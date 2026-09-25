@@ -14,7 +14,7 @@ Machine-readable spec: `GET /openapi.json`.
 - **Errors:** `{ "error": { "code": "invalid_request" | "not_found" | "forbidden" | "conflict" | "unauthorized" | "rate_limited" | "blocked", "message": "...", "details"?: any } }`
 - **Lists:** `{ "data": [...], "nextCursor": string | null }`, with query `?limit=50&cursor=...`.
 - **Timestamps:** ISO-8601 UTC strings.
-- **Rate limits:** 600 requests/min per principal (`429` with `Retry-After`). Public endpoints are limited per IP.
+- **Rate limits:** 600 requests/min per principal by default; public endpoints are limited per IP. A response includes `RateLimit-Limit`, `RateLimit-Remaining`, and `RateLimit-Reset`; a `429` also includes `Retry-After`. Stricter routes document their own cap.
 
 ## Auth
 
@@ -67,6 +67,7 @@ type SendStatus = 'active' | 'warming' | 'throttled' | 'paused' | 'under_review'
 type Brand = { id; orgId; name; slug; timezone; currency; postalAddress; defaultFromName; defaultFromEmail; replyTo;
   reviewStatus; sendStatus; sendStatusReason; publicKey;
   settings: { quietHours: [number, number] | null; smartSendingHours: number;
+              dailySendLimit?: number; // hard tenant ceiling; cannot exceed operator-configured maximum
               attribution: { touch: 'click' | 'click_or_human_open'; windowHours: number };
               doubleOptInDefault: boolean } ; createdAt };
 type PortfolioRow = { brand: { id; name; slug; sendStatus; reviewStatus };
@@ -106,13 +107,17 @@ type Profile = { id; email; phone; externalId; firstName; lastName; timezone; co
 | GET/PATCH/DELETE | `/v1/brands/:b/lists/:id` | |
 | POST | `/v1/brands/:b/lists/:id/members` | `{ profileIds: string[] }` |
 | DELETE | `/v1/brands/:b/lists/:id/members/:profileId` | |
-| POST | `/v1/brands/:b/imports` | `{ listId?, csv: string, consent: { state: 'subscribed' \| 'never_subscribed', attestation: string, source: string } }` → `ImportReport` (rejects role/disposable/invalid; flags purchased-list patterns) |
+| POST | `/v1/brands/:b/profile-imports` | Creates a 24-hour staged CSV import: `{ listId?, consent?: { state: 'never_subscribed' } \| { state: 'subscribed', source, attested: true } }` → `ProfileImport` + `uploadPath`. Limited to 10/hour. |
+| PUT | `/v1/brands/:b/profile-imports/:id/file` | Upload raw `text/csv` to the staged import. Maximum 20 MiB, 100,000 rows, and 64 columns. The accepted header set is `email`, `external_id`, `phone`, `first_name`, `last_name`, `timezone`, `country`, and `property.<name>`. Queues off-request processing. |
+| GET | `/v1/brands/:b/profile-imports/:id` | Safe progress/status only; never returns the CSV source. |
 | GET/POST | `/v1/brands/:b/segments` | POST `{ name, definition: SegmentGroup }` |
 | GET/PATCH/DELETE | `/v1/brands/:b/segments/:id` | segment includes `memberCount, evalStatus, lastFullEvalAt, lastEvalMs, timeRelative` |
 | POST | `/v1/brands/:b/segments/preview` | `{ definition }` → `{ count, sample: Profile[] (≤10), ms }` |
 | GET | `/v1/brands/:b/segments/:id/members?limit=&cursor=` | |
 
 `SegmentGroup` is defined in `packages/core/src/segment.ts`.
+
+An import defaults to `never_subscribed`; it cannot create marketable contacts unless an authorized caller explicitly records a consent-source attestation. Direct CSV subscription into a double-opt-in list is rejected. The raw source is cleared when processing completes, the CSV is malformed, or its retry budget is exhausted. `ProfileImport` includes `status`, row counters, `error`, and at most the first 100 row errors.
 
 ## Templates
 

@@ -1,0 +1,33 @@
+# Relay web pixel: onsite behaviour (Viewed Product, Added to Cart, Started Checkout, Active on Site).
+api_version = "2026-07"
+type = "web_pixel_extension"
+name = "relay-pixel"
+handle = "relay-pixel"
+
+# strict = sandboxed web worker (no DOM). Required for App Store pixels.
+runtime_context = "strict"
+
+# Shopify only loads the pixel when the visitor has granted these purposes
+# (or the region does not require consent). Marketing is needed because events
+# feed email flows (abandoned browse/cart).
+[customer_privacy]
+analytics = true
+marketing = true
+preferences = false
+sale_of_data = "enabled"
+
+# Set per shop by the app via the webPixelCreate mutation (settings JSON).
+[settings]
+type = "object"
+
+[settings.fields.publicKey]
+name = "Relay public key"
+description = "Brand public (publishable) key, pk_..."
+type = "single_line_text_field"
+validations = [{ name = "min", value = "1" }]
+
+[settings.fields.endpoint]
+name = "Relay endpoint"
+description = "Base URL of the Relay API, e.g. https://api.relay.example"
+type = "single_line_text_field"
+validations = [{ name = "min", value = "1" }]

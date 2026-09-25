@@ -1,0 +1,50 @@
+# Relay Shopify app configuration (Shopify CLI). Link with `shopify app config link`.
+# Docs: https://shopify.dev/docs/apps/build/cli-for-apps/app-configuration
+
+client_id = "REPLACE_WITH_CLIENT_ID"
+name = "Relay"
+handle = "relay-email"
+application_url = "https://app.relay.example/shopify"
+embedded = true
+
+[build]
+# We host our own backend (apps/api); the CLI must not rewrite our URLs on `shopify app dev`.
+automatically_update_urls_on_dev = false
+include_config_on_deploy = true
+
+[access_scopes]
+# Read-only by design: Relay never writes to the store.
+# PROTECTED CUSTOMER DATA: customer email, first/last name, phone and address are
+# Level 2 protected fields. Shopify redacts them from API responses and webhooks until
+# the app is approved for Level 2 access in the Partner Dashboard (API access → Protected
+# customer data). Without it, an email platform is useless: request it before launch.
+# read_checkouts is needed for checkouts/* webhooks (abandoned-cart flows).
+scopes = "read_customers,read_orders,read_products,read_checkouts"
+# We use the authorization-code grant (packages/shopify/src/oauth.ts, offline token), which
+# requires the legacy install flow. Switching to Shopify-managed install + token exchange
+# (recommended for embedded apps) would flip this to false and replace buildInstallUrl.
+use_legacy_install_flow = true
+
+[auth]
+redirect_urls = [
+  "https://api.relay.example/v1/integrations/shopify/callback",
+]
+
+[webhooks]
+api_version = "2026-07"
+
+  # Mandatory GDPR compliance topics (App Store requirement). These can only be
+  # configured here, not via webhookSubscriptionCreate. Operational topics
+  # (orders/*, customers/*, ...) are registered per shop by registerWebhooks() so
+  # nightly reconciliation can re-create subscriptions Shopify removed after 8 failures.
+  [[webhooks.subscriptions]]
+  compliance_topics = ["customers/data_request", "customers/redact", "shop/redact"]
+  uri = "https://api.relay.example/webhooks/shopify"
+
+  [[webhooks.subscriptions]]
+  # Declared here too so uninstall is caught even if per-shop registration never ran.
+  topics = ["app/uninstalled"]
+  uri = "https://api.relay.example/webhooks/shopify"
+
+[pos]
+embedded = false

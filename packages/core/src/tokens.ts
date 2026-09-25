@@ -14,10 +14,13 @@ export function signToken(payload: Record<string, unknown>, key: string, purpose
 }
 
 export function verifyToken<T = Record<string, unknown>>(token: string, key: string, purpose: string): T | null {
-  const [body, mac] = token.split('.');
-  if (!body || !mac) return null;
-  const expected = createHmac('sha256', key).update(`${purpose}.${body}`).digest().subarray(0, 16);
-  const given = Buffer.from(mac, 'base64url');
+  const parts = token.split('.');
+  const [body, mac] = parts;
+  if (parts.length !== 2 || !body || !mac) return null;
+  // Compare the canonical encoding, not decoded bytes: base64url decoding is lenient (ignores stray
+  // characters and unused trailing bits), which would let many strings verify as the same token.
+  const expected = Buffer.from(b64u(createHmac('sha256', key).update(`${purpose}.${body}`).digest().subarray(0, 16)));
+  const given = Buffer.from(mac);
   if (given.length !== expected.length || !timingSafeEqual(given, expected)) return null;
   try {
     const p = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as T & { exp?: number };

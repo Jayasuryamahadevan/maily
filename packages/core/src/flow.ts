@@ -65,28 +65,29 @@ export function validateFlow(def: unknown): FlowDefinition {
   const ids = Object.keys(d.nodes);
   if (ids.length > MAX_NODES) throw invalid(`Flow has more than ${MAX_NODES} nodes`);
   for (const id of ids) if (!NODE_ID.test(id)) throw invalid(`Bad node id "${id}"`);
-  if (d.entry !== null && !(d.entry in d.nodes)) throw invalid(`Entry node "${d.entry}" does not exist`);
+  if (d.entry !== null && !Object.hasOwn(d.nodes, d.entry)) throw invalid(`Entry node "${d.entry}" does not exist`);
   if (!d.reentry || !['once', 'window', 'always'].includes(d.reentry.mode)) throw invalid('Flow needs a reentry policy');
   if (d.reentry.mode === 'window' && !(d.reentry.windowHours! > 0)) throw invalid('Reentry window needs windowHours > 0');
   if (d.holdoutPercent !== undefined && !(d.holdoutPercent >= 0 && d.holdoutPercent <= 50)) throw invalid('holdoutPercent must be 0–50');
   if (d.profileFilter) validateSegment(d.profileFilter);
 
   const ref = (from: string, to: string | null) => {
-    if (to !== null && !(to in d.nodes)) throw invalid(`Node "${from}" points to missing node "${to}"`);
+    if (to !== null && !Object.hasOwn(d.nodes, to)) throw invalid(`Node "${from}" points to missing node "${to}"`);
   };
   for (const [id, n] of Object.entries(d.nodes)) {
     switch (n.type) {
       case 'delay':
-        if (!(n.duration?.amount > 0) || durationMs(n.duration) > 365 * 86_400_000) throw invalid(`Delay "${id}" must be between 1 minute and 365 days`);
+        if (!(n.duration && durationMs(n.duration) >= 60_000 && durationMs(n.duration) <= 365 * 86_400_000)) throw invalid(`Delay "${id}" must be between 1 minute and 365 days`);
         ref(id, n.next); break;
       case 'wait_for_event':
         if (!n.metric) throw invalid(`Wait "${id}" needs a metric`);
-        if (!(n.timeout?.amount > 0)) throw invalid(`Wait "${id}" needs a timeout`);
+        if (!(n.timeout && durationMs(n.timeout) > 0)) throw invalid(`Wait "${id}" needs a timeout`);
         ref(id, n.onEvent); ref(id, n.onTimeout); break;
       case 'condition':
         validateSegment(n.condition); ref(id, n.yes); ref(id, n.no); break;
       case 'split': {
         if (!Array.isArray(n.branches) || n.branches.length < 2) throw invalid(`Split "${id}" needs 2+ branches`);
+        if (n.branches.some((b) => !(b.percent >= 0))) throw invalid(`Split "${id}" has a negative or missing percent`);
         const total = n.branches.reduce((s, b) => s + b.percent, 0);
         if (Math.abs(total - 100) > 1e-9) throw invalid(`Split "${id}" percents must sum to 100 (got ${total})`);
         n.branches.forEach((b) => ref(id, b.next)); break;
@@ -158,7 +159,7 @@ export interface StepContext {
  */
 export function step(def: FlowDefinition, run: RunState, ctx: StepContext): StepResult {
   if (run.node === null) return { kind: 'exit', reason: 'completed' };
-  const n = def.nodes[run.node];
+  const n = Object.hasOwn(def.nodes, run.node) ? def.nodes[run.node] : undefined;
   if (!n) return { kind: 'exit', reason: 'completed' };
   switch (n.type) {
     case 'exit':

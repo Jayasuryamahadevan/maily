@@ -208,13 +208,15 @@ export function matchValue(v: unknown, op: FieldOp, target: unknown, now: Date):
     case 'not_in': return !present || !(target as unknown[]).map(norm).includes(norm(v));
     case 'gt': case 'gte': case 'lt': case 'lte': {
       if (!present) return false;
-      const a = comparable(v), b = comparable(target);
+      // Same rule as the SQL compiler: a numeric target compares numerically, anything else as a timestamp.
+      const numeric = isNumeric(target);
+      const a = numeric ? toNumber(v) : toTime(v), b = numeric ? toNumber(target) : toTime(target);
       if (Number.isNaN(a) || Number.isNaN(b)) return false;
       return op === 'gt' ? a > b : op === 'gte' ? a >= b : op === 'lt' ? a < b : a <= b;
     }
     case 'within_last_days': case 'more_than_days_ago': {
       if (!present) return false;
-      const t = new Date(v as string).getTime();
+      const t = toTime(v);
       if (Number.isNaN(t)) return false;
       const cutoff = now.getTime() - (target as number) * 86_400_000;
       return op === 'within_last_days' ? t >= cutoff : t < cutoff;
@@ -222,15 +224,16 @@ export function matchValue(v: unknown, op: FieldOp, target: unknown, now: Date):
   }
 }
 
-const norm = (v: unknown) => (typeof v === 'string' ? v.trim().toLowerCase() : v);
-/** Numbers compare numerically; ISO-8601 dates compare by epoch. */
-function comparable(v: unknown): number {
-  if (typeof v === 'number') return v;
+/** Text equality after trim + lowercase, like the SQL compiler (so 5 == "5" and true == "true"). */
+const norm = (v: unknown) => String(v).trim().toLowerCase();
+const isNumeric = (v: unknown) =>
+  typeof v === 'number' || (typeof v === 'string' && v.trim() !== '' && !Number.isNaN(Number(v)));
+function toNumber(v: unknown): number {
+  return isNumeric(v) ? Number(v) : NaN;
+}
+/** ISO-8601 strings and Dates compare by epoch; anything else is not a timestamp. */
+function toTime(v: unknown): number {
   if (v instanceof Date) return v.getTime();
-  if (typeof v === 'string') {
-    const n = Number(v);
-    if (v.trim() !== '' && !Number.isNaN(n)) return n;
-    return /^\d{4}-\d{2}-\d{2}/.test(v) ? new Date(v).getTime() : NaN;
-  }
+  if (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}/.test(v.trim())) return new Date(v.trim()).getTime();
   return NaN;
 }

@@ -19,7 +19,9 @@ export function classifyBounce(enhanced?: string | null, smtp?: number | null, d
   const code = enhanced ?? d.match(/\b([245])\.(\d{1,3})\.(\d{1,3})\b/)?.[0] ?? null;
   const [cls, subj, det] = (code ?? '').split('.').map(Number);
 
-  if (/\b(spf|dkim|dmarc|5\.7\.(1|23|25|26|515))\b|not authenticated|authentication/.test(d) || (subj === 7 && [23, 25, 26, 515].includes(det!))) {
+  // Generic 5.7.1 is NOT treated as auth here: it is also what Spamhaus/reputation blocks use, so
+  // it falls through to the block keywords first, then to the generic 5.7.x policy branch below.
+  if (/\b(spf|dkim|dmarc|5\.7\.(23|25|26|515))\b|not authenticated|authentication/.test(d) || (subj === 7 && [23, 25, 26, 515].includes(det!))) {
     return { class: 'policy', suppress: false, reason: 'Authentication/policy rejection (fix sender auth)' };
   }
   if (/blocked|blocklist|blacklist|spamhaus|reputation|rate limited|too many/.test(d)) {

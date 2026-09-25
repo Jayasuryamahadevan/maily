@@ -34,15 +34,17 @@ export function compileSegment(root: SegmentNode, startIndex = 1): Compiled {
       case 'gt': case 'gte': case 'lt': case 'lte': {
         const o = { gt: '>', gte: '>=', lt: '<', lte: '<=' }[op];
         // Numeric if both sides parse as numbers; otherwise compare as timestamps.
+        // COALESCE: an unparseable value is "no match" (false), never NULL — NULL would leak through NOT.
         if (typeof value === 'number' || (typeof value === 'string' && value.trim() !== '' && !Number.isNaN(Number(value)))) {
-          return `(${present} AND relay_try_numeric(${expr}::text) ${o} ${p(Number(value))})`;
+          return `(${present} AND COALESCE(relay_try_numeric(${expr}::text) ${o} ${p(Number(value))}, false))`;
         }
-        return `(${present} AND relay_try_timestamptz(${expr}::text) ${o} ${p(String(value))}::timestamptz)`;
+        return `(${present} AND COALESCE(relay_try_timestamptz(${expr}::text) ${o} relay_try_timestamptz(${p(String(value))}), false))`;
       }
+      // Days are exact 24h spans (as in core evaluate()), not calendar days, and may be fractional.
       case 'within_last_days':
-        return `(${present} AND relay_try_timestamptz(${expr}::text) >= now() - make_interval(days => ${p(value)}))`;
+        return `(${present} AND COALESCE(relay_try_timestamptz(${expr}::text) >= now() - make_interval(secs => ${p(value)}::float8 * 86400), false))`;
       case 'more_than_days_ago':
-        return `(${present} AND relay_try_timestamptz(${expr}::text) < now() - make_interval(days => ${p(value)}))`;
+        return `(${present} AND COALESCE(relay_try_timestamptz(${expr}::text) < now() - make_interval(secs => ${p(value)}::float8 * 86400), false))`;
     }
   };
 
@@ -59,16 +61,16 @@ export function compileSegment(root: SegmentNode, startIndex = 1): Compiled {
         return cmp(f.expr, n.op, n.value);
       }
       case 'event': {
+        // Decide before binding anything: parameters pushed but never referenced break the statement.
+        if (n.op === 'at_least' && (n.count ?? 1) === 0) return 'TRUE';
         const conds = [`e.brand_id = p.brand_id`, `e.profile_id = p.id`, `e.metric = ${p(n.metric)}`];
-        if (n.withinDays !== undefined) conds.push(`e.occurred_at >= now() - make_interval(days => ${p(n.withinDays)})`);
+        if (n.withinDays !== undefined) conds.push(`e.occurred_at >= now() - make_interval(secs => ${p(n.withinDays)}::float8 * 86400)`);
         if (n.humanOnly ?? true) conds.push(`NOT e.is_machine`);
         const pf = propFilters(n.where);
         if (pf) conds.push(pf);
         const where = conds.join(' AND ');
         if (n.op === 'none') return `(NOT EXISTS (SELECT 1 FROM events e WHERE ${where}))`;
-        if (n.op === 'at_least' && (n.count ?? 1) <= 1) {
-          return (n.count ?? 1) === 0 ? 'TRUE' : `(EXISTS (SELECT 1 FROM events e WHERE ${where}))`;
-        }
+        if (n.op === 'at_least' && (n.count ?? 1) === 1) return `(EXISTS (SELECT 1 FROM events e WHERE ${where}))`;
         const o = n.op === 'at_least' ? '>=' : n.op === 'at_most' ? '<=' : '=';
         return `((SELECT count(*) FROM events e WHERE ${where}) ${o} ${p(n.count)})`;
       }

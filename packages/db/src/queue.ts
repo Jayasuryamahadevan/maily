@@ -49,8 +49,9 @@ export async function claim(db: Db, lane: Lane, workerId: string, limit = 10, le
        LIMIT $3
      ), picked AS (
        SELECT id FROM jobs
-       WHERE id IN (SELECT id FROM fair)
-          OR id IN (SELECT id FROM jobs WHERE status = 'queued' AND lane = $1 AND run_at <= now() ORDER BY run_at LIMIT $3)
+       -- status is re-checked on the locked row version, so two workers can never claim the same job.
+       WHERE status = 'queued' AND (id IN (SELECT id FROM fair)
+          OR id IN (SELECT id FROM jobs WHERE status = 'queued' AND lane = $1 AND run_at <= now() ORDER BY run_at LIMIT $3))
        ORDER BY (id IN (SELECT id FROM fair)) DESC, run_at
        LIMIT $3
        FOR UPDATE SKIP LOCKED

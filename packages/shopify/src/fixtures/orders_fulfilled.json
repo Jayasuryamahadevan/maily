@@ -1,0 +1,22 @@
+{
+  "id": 5836410061045,
+  "name": "#1042",
+  "email": "jane.doe@example.com",
+  "created_at": "2026-09-20T14:03:11-04:00",
+  "processed_at": "2026-09-20T14:03:10-04:00",
+  "updated_at": "2026-09-21T09:15:00-04:00",
+  "cancelled_at": null,
+  "currency": "USD",
+  "total_price": "117.48",
+  "financial_status": "paid",
+  "fulfillment_status": "fulfilled",
+  "tags": "vip, wholesale, gift-note",
+  "customer": { "id": 7012345678901, "email": "jane.doe@example.com" },
+  "line_items": [
+    { "id": 14285711233269, "product_id": 8123456789012, "variant_id": 44123456789012, "title": "Merino Crew Sock", "quantity": 2, "price": "18.00", "sku": "SOCK-MER-M-CH" }
+  ],
+  "refunds": [],
+  "fulfillments": [
+    { "id": 4999000111, "created_at": "2026-09-21T09:14:58-04:00", "status": "success", "tracking_number": "1Z999AA10123456784" }
+  ]
+}

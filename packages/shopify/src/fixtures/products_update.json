@@ -1,0 +1,14 @@
+{
+  "id": 8123456789012,
+  "admin_graphql_api_id": "gid://shopify/Product/8123456789012",
+  "title": "Merino Crew Sock",
+  "handle": "merino-crew-sock",
+  "status": "active",
+  "updated_at": "2026-09-01T08:00:00-04:00",
+  "variants": [
+    { "id": 44123456789012, "price": "18.00", "sku": "SOCK-MER-M-CH" },
+    { "id": 44123456789013, "price": "16.00", "sku": "SOCK-MER-S-CH" }
+  ],
+  "image": { "id": 1, "src": "https://cdn.shopify.com/s/files/1/0000/0001/products/sock.jpg" },
+  "images": [{ "id": 1, "src": "https://cdn.shopify.com/s/files/1/0000/0001/products/sock.jpg" }]
+}

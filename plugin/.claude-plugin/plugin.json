@@ -1,0 +1,9 @@
+{
+  "name": "relay",
+  "description": "Relay email marketing for Claude Code: investigate why a profile did or didn't get an email, diagnose deliverability, and draft segments, templates, campaigns and flows through Relay's scoped, human-approved MCP server.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Relay"
+  },
+  "keywords": ["email", "marketing", "shopify", "deliverability", "mcp"]
+}

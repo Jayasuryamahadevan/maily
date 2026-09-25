@@ -1,0 +1,74 @@
+/** Job kind → handler. Handlers must be idempotent: the queue delivers at least once. */
+import { enqueue, evaluateSegmentFull, one, type Job } from '@relay/db';
+import { METRICS } from '@relay/core';
+import type { Ctx } from './context.js';
+import { processEvent, processSegmentEntered, processListJoined, advanceRun } from './flows.js';
+import { prepareCampaign, sendCampaignBatch } from './campaigns.js';
+import { processShopifyWebhook, runBackfill, reconcile, processPrivacyRequest } from './shopify.js';
+import { processSesFeedback } from './feedback.js';
+import { attributeOrder } from './attribution.js';
+import { evaluateBrand } from './breaker.js';
+import { runExport } from './exports.js';
+import { verifyDomain } from './domains.js';
+import { sendPlatformEmail } from './platform-email.js';
+import { sendMessage } from './send.js';
+import { processProfileImport } from './imports.js';
+
+export type Handler = (ctx: Ctx, job: Job) => Promise<void | { retryInMs: number }>;
+
+export const handlers: Record<string, Handler> = {
+  'event.process': async (ctx, j) => {
+    const { eventId, profileId, metric } = j.payload;
+    await processEvent(ctx, j.brand_id!, eventId, profileId, metric);
+    if (metric === METRICS.placedOrder) {
+      const ev = await one(ctx.db.pool, `SELECT properties FROM events WHERE brand_id = $1 AND id = $2`, [j.brand_id, eventId]);
+      const orderId = ev?.properties?.order_id;
+      if (orderId) await attributeOrder(ctx, j.brand_id!, String(orderId));
+    }
+  },
+  'flow.advance': (ctx, j) => advanceRun(ctx, j.payload.runId),
+  'segment.entered': (ctx, j) => processSegmentEntered(ctx, j.brand_id!, j.payload.segmentId, j.payload.profileIds),
+  'list.joined': (ctx, j) => processListJoined(ctx, j.brand_id!, j.payload.listId, j.payload.profileIds),
+  'segment.evaluate': async (ctx, j) => {
+    await ctx.db.tx(async (tx) => {
+      const seg = await one(tx, `SELECT id, brand_id, name, definition, time_relative FROM segments WHERE id = $1 FOR UPDATE SKIP LOCKED`, [j.payload.segmentId]);
+      if (!seg) return;
+      await tx.query(`UPDATE segments SET eval_status = 'evaluating' WHERE id = $1`, [seg.id]);
+      try {
+        const r = await evaluateSegmentFull(tx, seg);
+        ctx.log.info({ segmentId: seg.id, ...r }, 'segment evaluated');
+      } catch (e) {
+        throw e;
+      }
+    }).catch(async (e) => {
+      await ctx.db.query(`UPDATE segments SET eval_status = 'error', eval_error = $2 WHERE id = $1`, [j.payload.segmentId, (e as Error).message]);
+      throw e;
+    });
+  },
+  'campaign.prepare': (ctx, j) => prepareCampaign(ctx, j.payload.campaignId),
+  'campaign.batch': (ctx, j) => sendCampaignBatch(ctx, j.payload.campaignId, j.payload.batch),
+  'message.test': async (ctx, j) => {
+    const p = j.payload;
+    await sendMessage(ctx, {
+      brandId: j.brand_id!, profileId: p.profileId, kind: 'marketing', templateId: p.templateId, subject: `[TEST] ${p.subject}`,
+      preheader: p.preheader, fromName: p.fromName, fromEmail: p.fromEmail, smartSendingHours: 0, holdout: false,
+      idempotencyKey: `test:${j.id}:${p.profileId}`, source: { campaignId: p.campaignId ?? null }, test: true,
+    });
+  },
+  'shopify.webhook': async (ctx, j) => { await processShopifyWebhook(ctx, j.payload.webhookId); },
+  'shopify.backfill': async (ctx, j) => {
+    const again = await runBackfill(ctx, j.payload.integrationId);
+    if (again !== null) {
+      await enqueue(ctx.db.pool, 'shopify.backfill', j.payload, { brandId: j.brand_id, lane: 'bulk', runAt: new Date(Date.now() + again) });
+    }
+  },
+  'shopify.reconcile': async (ctx, j) => { await reconcile(ctx, j.payload.integrationId); },
+  'ses.feedback': (ctx, j) => processSesFeedback(ctx, j.payload.webhookId),
+  'attribution.order': (ctx, j) => attributeOrder(ctx, j.brand_id!, j.payload.orderExternalId),
+  'breaker.evaluate': (ctx, j) => evaluateBrand(ctx, j.payload.brandId),
+  'export.run': (ctx, j) => runExport(ctx, j.payload.exportId),
+  'privacy.request': (ctx, j) => processPrivacyRequest(ctx, j.payload.requestId),
+  'domain.verify': async (ctx, j) => { await verifyDomain(ctx, j.payload.domainId); },
+  'platform.email': (ctx, j) => sendPlatformEmail(ctx, j.payload),
+  'profile_import.process': (ctx, j) => processProfileImport(ctx, j.payload.importId),
+};
