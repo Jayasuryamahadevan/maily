@@ -1,0 +1,17 @@
+{
+  "name": "@relay/worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/main.ts",
+    "start": "tsx src/main.ts"
+  },
+  "dependencies": {
+    "@relay/core": "workspace:*",
+    "@relay/db": "workspace:*",
+    "@relay/mail": "workspace:*",
+    "@relay/shopify": "workspace:*",
+    "pino": "^10.3.1"
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "name": "@relay/mail",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@aws-sdk/client-sesv2": "^3.1139.0",
+    "@relay/core": "workspace:*",
+    "html-to-text": "^10.0.1",
+    "liquidjs": "^10.29.0",
+    "mjml": "^5.4.1",
+    "nodemailer": "^10.0.10"
+  },
+  "devDependencies": {
+    "@types/html-to-text": "^9.0.4",
+    "@types/mjml": "^5.0.0",
+    "@types/nodemailer": "^8.0.2"
+  }
+}
