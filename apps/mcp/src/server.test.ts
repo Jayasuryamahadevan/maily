@@ -180,6 +180,26 @@ describe('tool calls (MCP round trip)', () => {
     expect(calls[0]).toMatchObject({ method: 'GET', path: `${B}/integrations` });
   });
 
+  it('starts a broad marketer diagnosis from the read-only operating brief', async () => {
+    const { client, calls } = await connect(AGENT_DEFAULT_SCOPES, {
+      [`GET ${B}/operations/brief`]: {
+        generatedAt: '2026-09-29T10:00:00.000Z', state: 'attention', blockers: 0, needsAttention: 1,
+        summary: '1 area needs attention before scaling. Campaign preflight remains the final send gate.',
+        areas: [
+          { key: 'audience', label: 'Audience', state: 'pass', detail: '120 subscribed profiles can receive marketing email.', href: '/profiles' },
+          { key: 'campaigns', label: 'Campaigns', state: 'attention', detail: '1 campaign awaits human approval.', href: '/campaigns' },
+          { key: 'deliverability', label: 'Deliverability', state: 'pass', detail: 'Sending is active.', href: '/deliverability' },
+        ],
+      },
+    });
+    const r = await client.callTool({ name: 'operating_brief', arguments: {} });
+    expect(r.isError).toBeFalsy();
+    expect(text(r)).toContain('Marketing operating brief: attention.');
+    expect(text(r)).toContain('Campaigns: attention — 1 campaign awaits human approval.');
+    expect(text(r)).toContain('Campaign preflight remains the final send gate');
+    expect(calls).toEqual([expect.objectContaining({ method: 'GET', path: `${B}/operations/brief` })]);
+  });
+
   it('create_flow_draft validates locally and returns advice', async () => {
     const { client, calls } = await connect(AGENT_DEFAULT_SCOPES, {
       [`POST ${B}/flows`]: ({ body }: { body: unknown }) => [201, { id: 'f9', name: (body as { name: string }).name, status: 'draft', definition: (body as { definition: unknown }).definition }],

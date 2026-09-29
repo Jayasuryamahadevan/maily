@@ -88,6 +88,7 @@ Each tool is registered only if the key has **all** the scopes it needs.
 | `flow_report` | `flows:read` + `reports:read` | read |
 | `simulate_flow` | `flows:read` + `profiles:read` | dry run, no sends |
 | `create_flow_draft` | `flows:write` | draft; never live |
+| `operating_brief` | `reports:read` + `campaigns:read` + `flows:read` + `deliverability:read` + `settings:read` | read; cross-functional evidence only |
 | `integration_health` | `settings:read` | read Shopify sync evidence |
 | `deliverability_status` | `deliverability:read` | read |
 | `attribution_report`, `billing_usage` | `reports:read` | read |
@@ -116,6 +117,7 @@ and include `nextCursor`. Errors come back as `isError` with the API's `code` an
 - **Audit trail.** Every API call made through an agent key appears in the brand audit log as `agent:<keyId>`. Revoke the key to cut off the agent at once.
 - **Idempotency.** Every POST carries an `Idempotency-Key`, so retries never create duplicates.
 - **Commerce evidence.** `integration_health` reports durable connection, initial-sync and reconciliation checks. It deliberately does not treat a quiet store with no recent webhook as broken. Agents can diagnose the state but cannot request reconciliation; that remains a confirmed human action in the Integrations screen.
+- **Operating evidence.** `operating_brief` is the broad first-look diagnostic: audience, content/sender, campaigns, flows, deliverability, commerce and measurement. It exposes only aggregate evidence and navigation hints; campaign preflight and human approval remain the only route to a real send.
 
 ## Development
 

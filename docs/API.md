@@ -211,6 +211,7 @@ type CampaignReport = { recipients; sent; skipped: Record<SkipReason, number>; d
 |---|---|---|
 | GET | `/v1/brands/:b/reports/overview?days=30` | totals + daily series |
 | GET | `/v1/brands/:b/reports/attribution?days=30` | revenue under several models side by side (human-click 1d/3d/5d, click-or-human-open 5d, raw-open 5d as "industry default" comparison) + Shopify order truth |
+| GET | `/v1/brands/:b/operations/brief` | read-only cross-functional readiness for audience, content/sender, campaigns, flows, deliverability, commerce and measurement. Requires `reports:read`, `campaigns:read`, `flows:read`, `deliverability:read`, and `settings:read`; it never authorizes a send or replaces campaign preflight. |
 | GET | `/v1/brands/:b/billing/usage` | `{ period, messagedProfiles, forecast }` |
 | POST | `/v1/brands/:b/exports` | `{ kind: 'profiles' \| 'messages' \| 'events' \| 'full' }` → `Export` |
 | GET | `/v1/brands/:b/exports` | recent exports for the brand |

@@ -60,6 +60,7 @@ export const TOOL_SCOPES = {
   simulate_flow: ['flows:read', 'profiles:read'],
   flow_report: ['flows:read', 'reports:read'],
   flow_library: ['flows:read'],
+  operating_brief: ['reports:read', 'campaigns:read', 'flows:read', 'deliverability:read', 'settings:read'],
   integration_health: ['settings:read'],
   deliverability_status: ['deliverability:read'],
   attribution_report: ['reports:read'],
@@ -93,6 +94,7 @@ const INSTRUCTIONS = `Relay is an email marketing platform where every send, ski
 You are connected to ONE brand. Use these tools to investigate ("why didn't Jane get the cart email?" → explain_profile), to analyse reports, and to DRAFT segments, templates, campaigns and flows.
 You cannot activate flows or send campaigns directly: request_campaign_send submits a campaign for sending and, unless the key has the campaigns:send scope, a human must approve it in the Relay UI. Flows you create stay drafts until a human activates them.
 Before authoring definitions read relay://docs/segment-dsl and relay://docs/flow-dsl. Always validate and preview/simulate before proposing.
+For a broad operational diagnosis, call operating_brief first, then use the linked source-specific tools to investigate any blocker or attention item. The brief is evidence only and never replaces campaign preflight.
 Before relying on Shopify-based reports or customer events, call integration_health. A quiet store is not unhealthy by itself; only durable connection, initial-sync and reconciliation evidence decides readiness.
 Engagement numbers exclude machine opens (Apple MPP) and bot clicks; do not recommend strategies based on raw opens. Never suggest buying lists, hiding unsubscribe links or evading spam filters.
 All actions are recorded in the brand's audit log under this API key.`;
@@ -523,6 +525,17 @@ export function createRelayMcpServer(opts: CreateRelayMcpServerOptions): McpServ
     const page = await api.flows.library();
     return pageResult('library flow', { data: page.data ?? [], nextCursor: page.nextCursor ?? null },
       (f) => `${f.id} "${f.name}"${f.description ? `: ${f.description}` : ''}${f.requires?.length ? ` (before activating: ${f.requires.join(' ')})` : ''}`);
+  });
+
+  tool('operating_brief', {
+    title: 'Marketing operating brief',
+    description: 'Summarises evidence across audience, content and sender setup, campaign approvals, flow health, deliverability, commerce data and measurement. Use it first for a broad marketer-facing diagnosis, then investigate source-specific items. Read-only: it never authorizes a send or replaces campaign preflight.',
+    input: {},
+    annotations: READ,
+  }, async (_a, { api }) => {
+    const r = await api.operations.brief();
+    const lines = r.areas.map((x) => `- ${x.label}: ${x.state} — ${x.detail}`).join('\n');
+    return ok(`Marketing operating brief: ${r.state}. ${r.summary}\n${lines}`, r);
   });
 
   tool('integration_health', {

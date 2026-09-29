@@ -25,6 +25,7 @@ import deliverabilityRoutes from './routes/deliverability.js';
 import publicRoutes from './routes/public.js';
 import integrationsRoutes from './routes/integrations.js';
 import reportsRoutes from './routes/reports.js';
+import operationsRoutes from './routes/operations.js';
 import adminRoutes from './routes/admin.js';
 import subscriptionTopicRoutes from './routes/subscription-topics.js';
 
@@ -89,6 +90,7 @@ export async function buildApp() {
   await app.register(publicRoutes, ctx);
   await app.register(integrationsRoutes, ctx);
   await app.register(reportsRoutes, ctx);
+  await app.register(operationsRoutes, ctx);
   await app.register(adminRoutes, ctx);
 
   app.addHook('onClose', async () => {

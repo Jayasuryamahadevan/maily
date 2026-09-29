@@ -6,10 +6,10 @@
  * whole table row, an index signature allows additive server changes without breaking callers.
  */
 import type {
-  Check, ConsentState, FlowDefinition, PropertyFilter, Role, SegmentGroup, SkipReason, BreakerVerdict,
+  Check, ConsentState, FlowDefinition, PropertyFilter, Role, SegmentGroup, SkipReason, BreakerVerdict, MarketingOperatingBrief,
 } from '@relay/core';
 
-export type { Check, FlowDefinition, SegmentGroup, SkipReason, Role, ConsentState };
+export type { Check, FlowDefinition, SegmentGroup, SkipReason, Role, ConsentState, MarketingOperatingBrief };
 
 // ---------- conventions ----------
 

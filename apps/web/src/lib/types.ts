@@ -450,6 +450,19 @@ export interface Integration {
   error?: string | null;
 }
 
+// ---------- marketing operating brief (GET /operations/brief) ----------
+
+export type OperatingBriefState = 'ready' | 'attention' | 'blocked';
+export type OperatingAreaState = 'pass' | 'info' | 'attention' | 'block';
+export interface MarketingOperatingBrief {
+  generatedAt: ISODate;
+  state: OperatingBriefState;
+  summary: string;
+  blockers: number;
+  needsAttention: number;
+  areas: { key: 'audience' | 'content' | 'campaigns' | 'automations' | 'deliverability' | 'commerce' | 'measurement'; label: string; state: OperatingAreaState; detail: string; href: string }[];
+}
+
 // ---------- analytics dashboard (GET /brands/:id/reports/dashboard|leaderboard|decisions) ----------
 
 export interface DateWindow { from: string; to: string; days: number }

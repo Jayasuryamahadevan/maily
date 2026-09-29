@@ -5,6 +5,7 @@ import { ErrorBanner, SkeletonCards, SkeletonRows } from '@/components/ui/Feedba
 import { DateRangePicker } from '@/components/ui/DateRangePicker';
 import { BillingCard } from '@/components/overview/BillingCard';
 import { OnboardingChecklist } from '@/components/overview/OnboardingChecklist';
+import { OperatingBrief } from '@/components/overview/OperatingBrief';
 import { DashboardKpis, DecisionsPanel, HealthPanel, Leaderboard, RevenueTrend, VolumeTrend } from '@/components/analytics/Analytics';
 import { bp } from '@/lib/api';
 import { useBrand } from '@/lib/brand';
@@ -35,6 +36,7 @@ export default function OverviewPage() {
       <div className="filter-bar"><DateRangePicker value={range} onChange={setRange} /></div>
       <div className="stack-lg">
         <OnboardingChecklist />
+        <OperatingBrief brandId={brandId} />
         {q.error && !r ? <ErrorBanner error={q.error} onRetry={q.reload} title="Couldn’t load the overview" />
           : !r ? <SkeletonCards count={6} />
             : <div className={refetch} aria-busy={q.loading}>

@@ -354,6 +354,32 @@ describe('brand integration controls', () => {
       lastReconciliation: { checked: 12 },
     });
 
+    // The operating brief joins independent marketer concerns without leaking raw profiles,
+    // webhook payloads or provider credentials. Its only attention item here is a real, human
+    // approval boundary; every other required source is ready.
+    await worker.query(`UPDATE brands SET review_status = 'approved', send_status = 'active', postal_address = '1 Main Street' WHERE id = $1`, [brandId]);
+    await worker.query(`INSERT INTO profiles (brand_id, email, email_consent) VALUES ($1,$2,'subscribed')`, [brandId, `brief-${run}@example.test`]);
+    const template = await one(worker.pool,
+      `INSERT INTO templates (brand_id, name, format, source) VALUES ($1,$2,'html','<p>Hello</p>') RETURNING id`, [brandId, `Brief ${run}`]);
+    await worker.query(
+      `INSERT INTO sending_domains (brand_id, domain, return_path_domain, dkim_selector, dkim_private_key_sealed, dkim_public_key, status)
+       VALUES ($1,$2,$3,'relay','sealed-for-test','test-key','verified')`, [brandId, `mail-${run}.example.test`, `bounce.mail-${run}.example.test`]);
+    await worker.query(`INSERT INTO campaigns (brand_id, name, status, template_id) VALUES ($1,$2,'pending_approval',$3)`, [brandId, `Awaiting review ${run}`, template!.id]);
+    await worker.query(`INSERT INTO flows (brand_id, name, status, definition, trigger_type) VALUES ($1,$2,'live','{}','api')`, [brandId, `Lifecycle ${run}`]);
+    const operating = await app.inject({ method: 'GET', url: `/v1/brands/${brandId}/operations/brief`, headers: { cookie } });
+    expect(operating.statusCode).toBe(200);
+    expect(operating.json()).toMatchObject({
+      state: 'attention', blockers: 0, needsAttention: 1,
+      areas: expect.arrayContaining([
+        expect.objectContaining({ key: 'audience', state: 'pass' }),
+        expect.objectContaining({ key: 'content', state: 'pass' }),
+        expect.objectContaining({ key: 'campaigns', state: 'attention' }),
+        expect.objectContaining({ key: 'automations', state: 'pass' }),
+        expect.objectContaining({ key: 'deliverability', state: 'pass' }),
+        expect.objectContaining({ key: 'commerce', state: 'pass' }),
+      ]),
+    });
+
     const mut = { cookie, 'x-relay-csrf': csrf };
     const r1 = await app.inject({ method: 'POST', url: `/v1/brands/${brandId}/integrations/shopify/reconcile`, headers: mut });
     expect(r1.statusCode).toBe(202);
@@ -367,6 +393,7 @@ describe('brand integration controls', () => {
     // trigger live flows; the UI action is a human control boundary.
     await worker.query(`UPDATE api_keys SET scopes = ARRAY['settings:read','settings:write']::text[] WHERE id = $1`, [keyId]);
     expect((await app.inject({ method: 'POST', url: `/v1/brands/${brandId}/integrations/shopify/reconcile`, headers: { authorization: `Bearer ${apiKey}` } })).statusCode).toBe(403);
+    expect((await app.inject({ method: 'GET', url: `/v1/brands/${brandId}/operations/brief`, headers: { authorization: `Bearer ${apiKey}` } })).statusCode).toBe(403);
   });
 
   it('re-syncs (deduplicated) and disconnects, clearing the token', async () => {

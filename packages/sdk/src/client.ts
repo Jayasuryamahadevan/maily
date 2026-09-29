@@ -220,6 +220,11 @@ export class BrandClient {
   get = () => this.c.get<T.Brand>(this.p);
   update = (patch: T.BrandUpdate) => this.c.patch<T.Brand>(this.p, patch);
 
+  /** Read-only cross-functional evidence; campaign preflight remains the final send gate. */
+  readonly operations = {
+    brief: () => this.c.get<T.MarketingOperatingBrief & { generatedAt: T.Iso }>(`${this.p}/operations/brief`),
+  };
+
   readonly profiles = {
     list: (q: T.PageParams & { q?: string } = {}) => this.c.get<T.Page<T.ProfileSummary>>(`${this.p}/profiles`, q as Q),
     search: (q: string, page: T.PageParams = {}) => this.c.get<T.Page<T.ProfileSummary>>(`${this.p}/profiles`, { ...page, q }),

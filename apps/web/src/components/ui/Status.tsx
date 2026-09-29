@@ -36,6 +36,7 @@ const STATUS_TONE: Record<string, [Tone, string]> = {
   verified: ['ok', '✓'], pending: ['warn', '⧗'], ready: ['ok', '✓'], completed: ['ok', '✓'], running: ['info', '◷'],
   evaluating: ['info', '◷'], error: ['danger', '✕'], connected: ['ok', '✓'], disconnected: ['neutral', '○'],
   healthy: ['ok', '✓'], syncing: ['info', '◷'], attention: ['warn', '▲'],
+  blocked: ['danger', '■'], pass: ['ok', '✓'], info: ['info', 'i'],
   approved: ['ok', '✓'], rejected: ['danger', '✕'], waiting: ['info', '◷'], exited: ['neutral', '⇥'],
   subscribed: ['ok', '✓'], unsubscribed: ['danger', '✕'], never_subscribed: ['neutral', '○'],
   send: ['ok', '✓'], skip: ['danger', '⊘'], defer: ['warn', '◷'],
