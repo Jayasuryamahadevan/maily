@@ -10,3 +10,4 @@ export * from './tokens.js';
 export * from './crypto.js';
 export * from './scopes.js';
 export * from './metrics.js';
+export * from './integration-health.js';

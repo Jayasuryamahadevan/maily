@@ -65,13 +65,33 @@ function DisconnectDialog({ open, shop, pending, error, onCancel, onConfirm }: {
   );
 }
 
+function ReconcileDialog({ open, shop, pending, error, onCancel, onConfirm }: {
+  open: boolean; shop: string; pending: boolean; error: string | null; onCancel: () => void; onConfirm: () => void;
+}) {
+  return (
+    <Dialog open={open} onClose={onCancel} title="Check recent Shopify changes?">
+      <div className="stack">
+        <p>Relay will compare recent orders from <code>{shop}</code> with its existing data and repair anything a delayed or missed webhook did not deliver.</p>
+        <p className="subtle">This is not a historical re-import. Recent Shopify events are handled like live events; eligible flows may respond only to events from the last three days.</p>
+        <ErrorBanner error={error} title="Couldn’t queue a reconciliation" />
+        <div className="row" style={{ justifyContent: 'flex-end' }}>
+          <Button onClick={onCancel} disabled={pending}>Cancel</Button>
+          <Button variant="primary" loading={pending} onClick={onConfirm}>Check recent changes</Button>
+        </div>
+      </div>
+    </Dialog>
+  );
+}
+
 export function ShopifyCard({ brandId, integration, configured = true, onChange }: {
   brandId: string; integration: Integration | undefined; configured?: boolean; onChange?: () => void;
 }) {
   const [reconnect, setReconnect] = useState(false);
   const [confirming, setConfirming] = useState(false);
+  const [confirmingReconcile, setConfirmingReconcile] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const resync = useMutation(() => api.post<{ status: string }>(bp(brandId, '/integrations/shopify/backfill')));
+  const reconcile = useMutation(() => api.post<{ status: string }>(bp(brandId, '/integrations/shopify/reconcile')));
   const disconnect = useMutation(() => api.del(bp(brandId, '/integrations/shopify')));
   const connected = integration?.status === 'connected';
   const bf = integration?.backfill;
@@ -90,6 +110,14 @@ export function ShopifyCard({ brandId, integration, configured = true, onChange 
     if (r === undefined) return;
     setConfirming(false);
     setReconnect(false);
+    onChange?.();
+  };
+  const onReconcile = async () => {
+    setNotice(null);
+    const r = await reconcile.run();
+    if (!r) return;
+    setConfirmingReconcile(false);
+    setNotice(r.status === 'already_queued' ? 'A recent-change check is already queued or running.' : 'Recent Shopify changes are queued for reconciliation.');
     onChange?.();
   };
 
@@ -114,9 +142,19 @@ export function ShopifyCard({ brandId, integration, configured = true, onChange 
           {integration.error && <Alert tone="warn" title="Recent error">{integration.error}</Alert>}
           {notice && <Alert tone="ok">{notice}</Alert>}
           <ErrorBanner error={resync.error} title="Couldn’t start a re-sync" />
+          <ErrorBanner error={reconcile.error} title="Couldn’t check recent changes" />
           <dl className="kv">
             <dt>Store</dt><dd><code>{integration.shop ?? '—'}</code></dd>
             <dt>Connected</dt><dd><When iso={integration.connectedAt} none="Connection time not recorded" /></dd>
+            <dt>Connection health</dt>
+            <dd>
+              {integration.health ? <div className="stack">
+                <div className="row"><StatusBadge status={integration.health.state} /> <span>{integration.health.summary}</span></div>
+                <ul className="compact-list subtle">
+                  {integration.health.checks.map((c) => <li key={c.key}><StatusBadge status={c.state} label={humanize(c.key)} /> {c.detail}</li>)}
+                </ul>
+              </div> : <Unavailable reason="Health evidence is unavailable from this Relay server" />}
+            </dd>
             <dt>Historical backfill</dt>
             <dd>
               {bf ? (
@@ -147,10 +185,14 @@ export function ShopifyCard({ brandId, integration, configured = true, onChange 
           <div className="row">
             <Button size="sm" onClick={onResync} loading={resync.pending} disabled={busyBackfill}
               title={busyBackfill ? 'A backfill is already queued or running' : 'Re-read historical customers, orders and products from Shopify'}>Re-sync history</Button>
+            <Button size="sm" onClick={() => { reconcile.reset(); setConfirmingReconcile(true); }} loading={reconcile.pending} disabled={busyBackfill}
+              title={busyBackfill ? 'Wait for the historical sync to finish first' : 'Compare recent Shopify changes with Relay'}>Check recent changes</Button>
             {!reconnect && <Button size="sm" onClick={() => setReconnect(true)} disabled={!configured}>Reconnect or change store</Button>}
             <Button size="sm" variant="danger" onClick={() => { disconnect.reset(); setConfirming(true); }}>Disconnect</Button>
           </div>
           {reconnect && configured && <ConnectForm brandId={brandId} initial={integration.shop ?? undefined} label="Reconnect" />}
+          <ReconcileDialog open={confirmingReconcile} shop={integration.shop ?? 'this store'} pending={reconcile.pending} error={reconcile.error}
+            onCancel={() => setConfirmingReconcile(false)} onConfirm={onReconcile} />
           <DisconnectDialog open={confirming} shop={integration.shop ?? 'this store'} pending={disconnect.pending} error={disconnect.error}
             onCancel={() => setConfirming(false)} onConfirm={onDisconnect} />
         </div>

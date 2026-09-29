@@ -324,6 +324,12 @@ export class BrandClient {
     verifyDomain: (id: string) => this.c.post<T.DomainVerification>(`${this.p}/domains/${enc(id)}/verify`),
   };
 
+  readonly integrations = {
+    list: () => this.c.get<T.IntegrationsResponse>(`${this.p}/integrations`),
+    /** Queues one safe, deduplicated comparison of recent Shopify orders. Human UI only; MCP does not expose it. */
+    reconcileShopify: () => this.c.post<{ status: 'queued' | 'already_queued' }>(`${this.p}/integrations/shopify/reconcile`),
+  };
+
   readonly suppressions = {
     list: (q: T.SuppressionQuery = {}) => this.c.get<T.Page<T.Suppression>>(`${this.p}/suppressions`, q as Q),
     add: (email: string) => this.c.post<T.Suppression>(`${this.p}/suppressions`, { email, reason: 'manual' }),

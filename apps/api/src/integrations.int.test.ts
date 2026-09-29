@@ -338,6 +338,37 @@ describe('Shopify webhooks', () => {
 });
 
 describe('brand integration controls', () => {
+  it('reports durable health and deduplicates a human-requested reconciliation', async () => {
+    const integ = await one(worker.pool, `SELECT id FROM integrations WHERE external_account = $1`, [shop]);
+    await worker.query(
+      `UPDATE integrations
+       SET status = 'active', status_detail = NULL, backfill_status = 'done', backfill_cursor = NULL,
+           last_reconciled_at = now(), last_reconciliation = '{"checked":12}'::jsonb
+       WHERE id = $1`, [integ!.id]);
+
+    const list = await app.inject({ method: 'GET', url: `/v1/brands/${brandId}/integrations`, headers: { cookie } });
+    expect(list.statusCode).toBe(200);
+    expect(list.json().data[0]).toMatchObject({
+      type: 'shopify',
+      health: { state: 'healthy', checks: expect.arrayContaining([expect.objectContaining({ key: 'reconciliation', state: 'pass' })]) },
+      lastReconciliation: { checked: 12 },
+    });
+
+    const mut = { cookie, 'x-relay-csrf': csrf };
+    const r1 = await app.inject({ method: 'POST', url: `/v1/brands/${brandId}/integrations/shopify/reconcile`, headers: mut });
+    expect(r1.statusCode).toBe(202);
+    expect(r1.json()).toEqual({ status: 'queued' });
+    const r2 = await app.inject({ method: 'POST', url: `/v1/brands/${brandId}/integrations/shopify/reconcile`, headers: mut });
+    expect(r2.statusCode).toBe(202);
+    expect(r2.json()).toEqual({ status: 'already_queued' });
+    expect(await many(worker.pool, `SELECT id FROM jobs WHERE kind = 'shopify.reconcile' AND payload->>'integrationId' = $1 AND status = 'queued'`, [integ!.id])).toHaveLength(1);
+    expect(await one(worker.pool, `SELECT 1 FROM audit_log WHERE brand_id = $1 AND action = 'integration.reconciliation_requested'`, [brandId])).not.toBeNull();
+    // Even an API key deliberately granted settings:write cannot import recent events that may
+    // trigger live flows; the UI action is a human control boundary.
+    await worker.query(`UPDATE api_keys SET scopes = ARRAY['settings:read','settings:write']::text[] WHERE id = $1`, [keyId]);
+    expect((await app.inject({ method: 'POST', url: `/v1/brands/${brandId}/integrations/shopify/reconcile`, headers: { authorization: `Bearer ${apiKey}` } })).statusCode).toBe(403);
+  });
+
   it('re-syncs (deduplicated) and disconnects, clearing the token', async () => {
     const mut = { cookie, 'x-relay-csrf': csrf };
     const integ = await one(worker.pool, `SELECT id FROM integrations WHERE external_account = $1`, [shop]);

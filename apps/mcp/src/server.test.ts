@@ -154,6 +154,32 @@ describe('tool calls (MCP round trip)', () => {
     expect(calls).toHaveLength(0);
   });
 
+  it('reports durable Shopify health without treating webhook silence as a failure', async () => {
+    const { client, calls } = await connect(AGENT_DEFAULT_SCOPES, {
+      [`GET ${B}/integrations`]: {
+        data: [{
+          id: 'i1', type: 'shopify', status: 'connected', shop: 'acme.myshopify.com',
+          lastReconciliationAt: '2026-09-29T10:00:00.000Z',
+          health: {
+            state: 'healthy', summary: 'Shopify is connected, historical data is imported, and recent changes are reconciled.',
+            checks: [
+              { key: 'connection', state: 'pass', detail: 'OAuth connection is active.' },
+              { key: 'historical_sync', state: 'pass', detail: 'Historical sync completed.' },
+              { key: 'reconciliation', state: 'pass', detail: 'Recent store changes were reconciled successfully.' },
+            ],
+          },
+        }],
+        providers: { shopify: { configured: true } },
+      },
+    });
+    const r = await client.callTool({ name: 'integration_health', arguments: {} });
+    expect(r.isError).toBeFalsy();
+    expect(text(r)).toContain('Shopify acme.myshopify.com: healthy.');
+    expect(text(r)).toContain('historical sync: pass');
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ method: 'GET', path: `${B}/integrations` });
+  });
+
   it('create_flow_draft validates locally and returns advice', async () => {
     const { client, calls } = await connect(AGENT_DEFAULT_SCOPES, {
       [`POST ${B}/flows`]: ({ body }: { body: unknown }) => [201, { id: 'f9', name: (body as { name: string }).name, status: 'draft', definition: (body as { definition: unknown }).definition }],

@@ -441,6 +441,12 @@ export interface Integration {
   lastWebhookAt?: ISODate | null;
   lastReconciliationAt?: ISODate | null;
   lastReconciliation?: { checked?: number; missing?: number; repaired?: number; detail?: string } | null;
+  /** Derived only from durable connection/backfill/reconciliation evidence. Webhook silence is not an error for a quiet store. */
+  health?: {
+    state: 'healthy' | 'syncing' | 'attention' | 'disconnected' | string;
+    summary: string;
+    checks: { key: 'connection' | 'historical_sync' | 'reconciliation' | string; state: 'pass' | 'pending' | 'fail' | string; detail: string }[];
+  } | null;
   error?: string | null;
 }
 

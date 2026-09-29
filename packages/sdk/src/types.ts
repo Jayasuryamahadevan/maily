@@ -70,6 +70,35 @@ export type BrandUpdate = Partial<Pick<Brand, 'name' | 'timezone' | 'currency' |
   settings?: Partial<Pick<Brand['settings'], 'quietHours' | 'smartSendingHours' | 'attribution' | 'doubleOptInDefault' | 'dailySendLimit'>>;
 };
 
+// ---------- integrations ----------
+
+export type IntegrationHealthState = 'healthy' | 'syncing' | 'attention' | 'disconnected';
+export type IntegrationCheckState = 'pass' | 'pending' | 'fail';
+
+/** A non-sensitive summary of one connected data source. Tokens, scopes and raw payloads never appear here. */
+export interface Integration {
+  id: string;
+  type: 'shopify' | string;
+  status: 'connected' | 'disconnected' | 'error' | string;
+  shop: string | null;
+  connectedAt: Iso | null;
+  backfill: { status: 'pending' | 'running' | 'completed' | 'error' | string; stage: string | null };
+  lastWebhookAt: Iso | null;
+  lastReconciliationAt: Iso | null;
+  lastReconciliation: { checked?: number; startedAt?: Iso; completedAt?: Iso } | null;
+  health: {
+    state: IntegrationHealthState | string;
+    summary: string;
+    checks: { key: 'connection' | 'historical_sync' | 'reconciliation' | string; state: IntegrationCheckState | string; detail: string }[];
+  } | null;
+  error: string | null;
+}
+
+export interface IntegrationsResponse {
+  data: Integration[];
+  providers: { shopify: { configured: boolean } };
+}
+
 // ---------- profiles & events ----------
 
 /** A profile row as returned by search and segment membership listings. */

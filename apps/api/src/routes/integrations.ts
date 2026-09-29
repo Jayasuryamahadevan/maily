@@ -8,7 +8,7 @@
  * worker (apps/worker/src/shopify.ts, feedback.ts), which also re-enqueues anything left pending.
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { RelayError, ROLE_SCOPES, notFound, invalid, randomToken, seal, sha256, type Role } from '@relay/core';
+import { assessShopifyIntegrationHealth, RelayError, ROLE_SCOPES, notFound, invalid, randomToken, seal, sha256, type Role } from '@relay/core';
 import { one, many, enqueue, audit, type Queryable } from '@relay/db';
 import {
   isValidShopDomain, buildInstallUrl, verifyOAuthHmac, exchangeCodeForToken, hasRequiredScopes,
@@ -61,6 +61,14 @@ const notConfigured = () => new RelayError('not_configured', 'Shopify app not co
 function integrationJson(r: any) {
   const status = r.status === 'active' ? 'connected' : r.status;
   const stage = typeof r.backfill_cursor?.stage === 'string' ? r.backfill_cursor.stage : null;
+  const health = r.provider === 'shopify'
+    ? assessShopifyIntegrationHealth({
+      status: r.status,
+      statusDetail: r.status_detail,
+      backfillStatus: r.backfill_status,
+      lastReconciledAt: r.last_reconciled_at,
+    })
+    : null;
   return {
     id: r.id,
     type: r.provider as string,
@@ -73,6 +81,8 @@ function integrationJson(r: any) {
     },
     lastWebhookAt: r.last_webhook_at,
     lastReconciliationAt: r.last_reconciled_at,
+    lastReconciliation: r.last_reconciliation ?? null,
+    health,
     error: r.status_detail ?? null,
   };
 }
@@ -164,7 +174,7 @@ export default async function integrationsRoutes(app: FastifyInstance, ctx: AppC
     const { brandId } = P(req);
     await requireBrand(ctx, req, brandId, 'settings:read');
     const rows = await db.brand(brandId, (tx) => many(tx,
-      `SELECT id, provider, external_account, status, status_detail, backfill_status, backfill_cursor, last_webhook_at, last_reconciled_at, connected_at, created_at
+      `SELECT id, provider, external_account, status, status_detail, backfill_status, backfill_cursor, last_webhook_at, last_reconciled_at, last_reconciliation, connected_at, created_at
        FROM integrations WHERE brand_id = $1
        ORDER BY (status = 'active') DESC, COALESCE(connected_at, created_at) DESC`, [brandId]));
     // `providers` tells the UI whether a connect button can work at all on this deployment.
@@ -199,6 +209,39 @@ export default async function integrationsRoutes(app: FastifyInstance, ctx: AppC
         await audit(tx, { orgId: a.orgId, brandId, actor: a.actor, action: 'integration.backfill_requested', target: `integration:${integ.id}`, ip: req.ip });
       }
       return { status: integ.backfill_status === 'running' ? 'running' : 'pending' };
+    });
+    reply.status(202);
+    return out;
+  });
+
+  route(app, { method: 'POST', url: '/v1/brands/:brandId/integrations/shopify/reconcile', summary: 'Reconcile recent Shopify orders on demand', scope: 'settings:write' }, async (req, reply) => {
+    const { brandId } = P(req);
+    const a = await requireBrand(ctx, req, brandId, 'settings:write');
+    // Recent Shopify events can enter a live flow. Like campaign approval and deliverability
+    // recovery, that is a deliberate human decision—not merely a capability omitted from MCP.
+    requireUser(req);
+    const out = await db.brand(brandId, async (tx) => {
+      const integ = await one(tx,
+        `SELECT id, external_account, backfill_status
+         FROM integrations
+         WHERE brand_id = $1 AND provider = 'shopify' AND status = 'active'
+         FOR UPDATE`, [brandId]);
+      if (!integ) throw invalid('Connect Shopify before reconciling recent changes');
+      // A Shopify store permits only one bulk operation at a time. A full backfill owns that
+      // operation, so the incremental repair must wait until the historical snapshot is complete.
+      if (integ.backfill_status !== 'done') throw invalid('Wait for the historical Shopify sync to complete before reconciling recent changes');
+      // Share the scheduler's dedupe key. A human click never creates a competing reconciliation;
+      // it either queues one or reports the job that is already queued/running.
+      const jobId = await enqueue(tx, 'shopify.reconcile', { integrationId: integ.id }, {
+        brandId, lane: 'maintenance', dedupeKey: integ.id,
+      });
+      if (jobId) {
+        await audit(tx, {
+          orgId: a.orgId, brandId, actor: a.actor, action: 'integration.reconciliation_requested',
+          target: `integration:${integ.id}`, detail: { provider: 'shopify', shop: integ.external_account, jobId }, ip: req.ip,
+        });
+      }
+      return { status: jobId ? 'queued' : 'already_queued' };
     });
     reply.status(202);
     return out;

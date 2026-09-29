@@ -328,7 +328,17 @@ export async function reconcile(ctx: Ctx, integrationId: string) {
       if (!r.orders.pageInfo.hasNextPage) break;
       after = r.orders.pageInfo.endCursor;
     }
-    await ctx.db.query(`UPDATE integrations SET last_reconciled_at = $2 WHERE id = $1`, [integrationId, startedAt]);
+    const completedAt = new Date();
+    // Keep an operational summary separate from raw webhook/order evidence. It lets the API report
+    // whether marketers and agents can trust current Shopify-based reports without exposing any
+    // customer or order payloads.
+    await ctx.db.query(
+      `UPDATE integrations
+       SET last_reconciled_at = $2,
+           last_reconciliation = $3
+       WHERE id = $1`,
+      [integrationId, completedAt, JSON.stringify({ checked: n, startedAt: startedAt.toISOString(), completedAt: completedAt.toISOString() })],
+    );
     ctx.log.info({ integrationId, orders: n }, 'shopify reconciliation done');
   } catch (e) {
     if (e instanceof ShopifyAuthError) return markDisconnected(ctx, integrationId, e.message);

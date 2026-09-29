@@ -60,6 +60,7 @@ export const TOOL_SCOPES = {
   simulate_flow: ['flows:read', 'profiles:read'],
   flow_report: ['flows:read', 'reports:read'],
   flow_library: ['flows:read'],
+  integration_health: ['settings:read'],
   deliverability_status: ['deliverability:read'],
   attribution_report: ['reports:read'],
   billing_usage: ['reports:read'],
@@ -92,6 +93,7 @@ const INSTRUCTIONS = `Relay is an email marketing platform where every send, ski
 You are connected to ONE brand. Use these tools to investigate ("why didn't Jane get the cart email?" → explain_profile), to analyse reports, and to DRAFT segments, templates, campaigns and flows.
 You cannot activate flows or send campaigns directly: request_campaign_send submits a campaign for sending and, unless the key has the campaigns:send scope, a human must approve it in the Relay UI. Flows you create stay drafts until a human activates them.
 Before authoring definitions read relay://docs/segment-dsl and relay://docs/flow-dsl. Always validate and preview/simulate before proposing.
+Before relying on Shopify-based reports or customer events, call integration_health. A quiet store is not unhealthy by itself; only durable connection, initial-sync and reconciliation evidence decides readiness.
 Engagement numbers exclude machine opens (Apple MPP) and bot clicks; do not recommend strategies based on raw opens. Never suggest buying lists, hiding unsubscribe links or evading spam filters.
 All actions are recorded in the brand's audit log under this API key.`;
 
@@ -521,6 +523,21 @@ export function createRelayMcpServer(opts: CreateRelayMcpServerOptions): McpServ
     const page = await api.flows.library();
     return pageResult('library flow', { data: page.data ?? [], nextCursor: page.nextCursor ?? null },
       (f) => `${f.id} "${f.name}"${f.description ? `: ${f.description}` : ''}${f.requires?.length ? ` (before activating: ${f.requires.join(' ')})` : ''}`);
+  });
+
+  tool('integration_health', {
+    title: 'Integration health',
+    description: 'Shows whether Shopify data is safe to rely on for reports, attribution and automations. Uses durable connection, historical-sync and successful-reconciliation evidence; a quiet storefront with no recent webhook is not marked unhealthy. Read-only. A human can request an on-demand reconciliation in Relay’s Integrations screen.',
+    input: {},
+    annotations: READ,
+  }, async (_a, { api }) => {
+    const result = await api.integrations.list();
+    const shopify = result.data.find((i) => i.type === 'shopify');
+    if (!shopify) return ok('Shopify is not connected. Shopify order attribution and store-driven automations have no commerce source.', result);
+    const health = shopify.health;
+    if (!health) return ok(`Shopify ${shopify.shop ?? '(unknown store)'} is ${shopify.status}, but this Relay server did not return health evidence. Ask a human to inspect Integrations.`, shopify);
+    const checks = health.checks.map((c) => `- ${c.key.replace(/_/g, ' ')}: ${c.state} — ${c.detail}`).join('\n');
+    return ok(`Shopify ${shopify.shop ?? '(unknown store)'}: ${health.state}. ${health.summary}\n${checks}\nLast successful reconciliation: ${shopify.lastReconciliationAt ?? 'none recorded'}.`, shopify);
   });
 
   // ---------------- deliverability, reports, billing ----------------

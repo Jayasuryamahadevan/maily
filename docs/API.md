@@ -221,11 +221,12 @@ type CampaignReport = { recipients; sent; skipped: Record<SkipReason, number>; d
 
 | Method | Path | Notes |
 |---|---|---|
-| GET | `/v1/brands/:b/integrations` | |
+| GET | `/v1/brands/:b/integrations` | Shopify rows include durable `health` evidence: connection, historical sync and successful reconciliation. Webhook silence alone never marks a quiet store unhealthy. |
 | GET | `/v1/integrations/shopify/install?brandId=&shop=` | redirects to Shopify OAuth |
 | GET | `/v1/integrations/shopify/callback` | OAuth callback; redirects to `/b/:brandId/integrations?connected=shopify` or `?error=<code>` |
 | DELETE | `/v1/brands/:b/integrations/shopify` | disconnect (clears the token; webhooks for the shop are then ignored) |
 | POST | `/v1/brands/:b/integrations/shopify/backfill` | re-run the historical backfill (202) |
+| POST | `/v1/brands/:b/integrations/shopify/reconcile` | signed-in human-only incremental check of recent Shopify orders (202 `{ status: 'queued' \| 'already_queued' }`). Requires a completed historical backfill; it shares the scheduler dedupe key and may process eligible events from the last three days. |
 | POST | `/webhooks/shopify` | HMAC-verified; includes mandatory compliance topics. `X-Shopify-Triggered-At` is required and must be within 72 h (5 min future skew), otherwise 400 `stale_webhook`. A shop domain in the signed body must match the header. Replays are deduplicated both by webhook id and by topic plus a hash of the signed body. Compliance requests (`customers/redact` etc.) create one privacy request for each brand that ever held the shop. |
 | POST | `/webhooks/ses` | SNS-signed SES feedback (bounces, complaints, deliveries). Only topics listed in `SES_SNS_TOPIC_ARNS` are accepted (required in production); `SubscriptionConfirmation` is confirmed automatically for an allowed topic. Messages older than 2 h or more than 5 min in the future are rejected (`stale_message`). |
 
