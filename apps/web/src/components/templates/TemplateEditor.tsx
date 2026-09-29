@@ -14,6 +14,7 @@ import { useApi, useDebounced, useMutation } from '@/lib/hooks';
 import type { ListResponse, Profile, RenderResult, Template, TemplateFormat, TemplateVersion } from '@/lib/types';
 import { EmailPreview } from './EmailPreview';
 import { ProfilePicker } from './ProfilePicker';
+import { useConfirm } from '@/components/ui/ConfirmDialog';
 
 export const STARTER_MJML = `<mjml>
   <mj-head>
@@ -67,6 +68,7 @@ const VARIABLES: [string, string][] = [
 const asArray = <T,>(r: ListResponse<T> | T[] | undefined): T[] | undefined => (r === undefined ? undefined : Array.isArray(r) ? r : r.data);
 
 export function TemplateEditor({ templateId }: { templateId?: string }) {
+  const { ask, dialog } = useConfirm();
   const { brandId } = useBrand();
   const router = useRouter();
   const base = `/b/${brandId}/templates`;
@@ -137,12 +139,13 @@ export function TemplateEditor({ templateId }: { templateId?: string }) {
 
   return (
     <>
+      {dialog}
       <PageHeader
         breadcrumbs={<Link href={base}>Templates</Link>}
         title={templateId ? name || 'Template' : 'New template'}
         description={templateId ? 'Saving creates a new version. Flows and campaigns already sending keep the version they started with.' : 'MJML or HTML with Liquid variables.'}
         actions={<>
-          {templateId && <Button variant="danger" loading={del.pending} onClick={() => { if (confirm(`Delete template “${name}”?`)) void del.run(); }}>Delete</Button>}
+          {templateId && <Button variant="danger" loading={del.pending} onClick={() => ask({ title: `Delete template “${name}”?`, body: 'Campaigns and flows that reference it will fail preflight until you pick another template.', tone: 'danger', confirmLabel: 'Delete template' }, () => void del.run())}>Delete</Button>}
           <Button variant="primary" loading={save.pending} disabled={!!nameError} onClick={async () => {
             const r = await save.run();
             if (r) setStatus(templateId ? `Saved as version ${r.version ?? 'new'}` : 'Template created');

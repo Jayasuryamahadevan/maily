@@ -1,4 +1,8 @@
-# Local development stack. Production uses managed services (see infra/terraform).
+# Local development stack. Production uses managed PostgreSQL and a real SES account; see
+# docs/OPERATIONS.md.
+#
+#   docker compose up -d                    # dependencies only (Postgres + Mailpit)
+#   docker compose --profile stack up -d    # also build and run migrate, API, worker and web
 services:
   postgres:
     image: postgres:17-alpine
@@ -21,5 +25,54 @@ services:
     image: axllent/mailpit:latest
     ports: ["127.0.0.1:1025:1025", "127.0.0.1:8025:8025"]
 
+  # ---- full stack (opt-in) ----
+  migrate:
+    profiles: [stack]
+    build: { context: ., target: migrate }
+    env_file: .env
+    environment: &containerdb
+      NODE_ENV: development
+      DATABASE_URL_OWNER: postgres://relay_owner:relay_owner@postgres:5432/relay
+      DATABASE_URL_APP: postgres://relay_app:relay_app@postgres:5432/relay
+      DATABASE_URL_WORKER: postgres://relay_worker:relay_worker@postgres:5432/relay
+      SMTP_HOST: mailpit
+      SMTP_PORT: "1025"
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  api:
+    profiles: [stack]
+    build: { context: ., target: api }
+    env_file: .env
+    environment: *containerdb
+    ports: ["127.0.0.1:4000:4000"]
+    # The API streams export downloads that the worker writes.
+    volumes:
+      - exports:/app/data/exports
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  worker:
+    profiles: [stack]
+    build: { context: ., target: worker }
+    env_file: .env
+    environment: *containerdb
+    volumes:
+      - exports:/app/data/exports
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      mailpit: { condition: service_started }
+
+  web:
+    profiles: [stack]
+    build:
+      context: .
+      target: web
+      args: { API_URL: "http://api:4000" }
+    ports: ["127.0.0.1:3000:3000"]
+    depends_on:
+      api: { condition: service_healthy }
+
 volumes:
   pgdata:
+  exports:

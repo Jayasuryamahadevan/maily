@@ -71,6 +71,8 @@ export interface BrandSettings {
   smartSendingHours: number;
   attribution: { touch: 'click' | 'click_or_human_open'; windowHours: number };
   doubleOptInDefault: boolean;
+  /** Hostnames whose links are kept on browser (pixel/track) events; other URLs are dropped. */
+  storefrontHosts?: string[];
 }
 export interface Brand {
   id: string; orgId: string; name: string; slug: string; timezone: string; currency: string;
@@ -131,7 +133,7 @@ export interface TimelineItem {
 export interface Check { name: string; pass: boolean; detail?: string }
 export type SkipReason =
   | 'no_email' | 'invalid_email' | 'suppressed' | 'not_subscribed' | 'brand_paused' | 'brand_not_approved'
-  | 'domain_unverified' | 'dmarc_missing' | 'smart_sending' | 'holdout';
+  | 'domain_unverified' | 'dmarc_missing' | 'smart_sending' | 'holdout' | 'topic_unsubscribed' | 'topic_unavailable';
 
 /** ASSUMED: identifies where a message came from. */
 export interface MessageSource { type: 'campaign' | 'flow'; id: string; name?: string; nodeId?: string; nodeLabel?: string }
@@ -214,16 +216,26 @@ export interface Template {
 export interface TemplateVersion { id?: string; version: number; createdAt: ISODate; createdBy?: string | null; source?: string; format?: TemplateFormat }
 export interface RenderResult { html: string; text: string; subject: string; warnings: string[] }
 
+// ---------- recipient subscription preferences ----------
+
+export interface SubscriptionTopic {
+  id: string; name: string; description: string | null; defaultSubscribed: boolean;
+  isDefault: boolean; status: 'active' | 'archived'; createdAt: ISODate; updatedAt?: ISODate;
+  explicitPreferenceCount?: number; optedOutCount?: number;
+}
+
 // ---------- campaigns ----------
 
 export type CampaignStatus = 'draft' | 'pending_approval' | 'scheduled' | 'sending' | 'sent' | 'paused' | 'cancelled' | 'failed';
 export interface AudienceRef { type: 'list' | 'segment'; id: string }
 export interface Campaign {
   id: string; name: string; status: CampaignStatus | string; templateId: string;
+  topicId?: string | null;
   subject: string; preheader?: string | null; fromName?: string | null; fromEmail?: string | null;
   audience: { include: AudienceRef[]; exclude: AudienceRef[] };
   smartSendingHours?: number | null; holdoutPercent?: number | null;
   sendAt?: ISODate | null; sentAt?: ISODate | null; createdAt?: ISODate; updatedAt?: ISODate;
+  recipientCount?: number | null; sendStartedAt?: ISODate | null; requestedBy?: string | null; approvedBy?: string | null; approvedAt?: ISODate | null;
 }
 export interface Preflight {
   audienceSize: number; suppressed: number; notSubscribed: number; estimatedSends: number;
@@ -254,7 +266,7 @@ export type DelayNode = { type: 'delay'; duration: Duration; next: string | null
 export type WaitNode = { type: 'wait_for_event'; metric: string; where?: PropertyFilter[]; timeout: Duration; onEvent: string | null; onTimeout: string | null };
 export type ConditionNode = { type: 'condition'; condition: SegmentGroup; yes: string | null; no: string | null };
 export type SplitNode = { type: 'split'; branches: { percent: number; next: string | null }[] };
-export type SendEmailNode = { type: 'send_email'; templateId: string; subject: string; preheader?: string; smartSendingHours?: number; next: string | null };
+export type SendEmailNode = { type: 'send_email'; templateId: string; subject: string; preheader?: string; topicId?: string; smartSendingHours?: number; next: string | null };
 export type UpdateProfileNode = { type: 'update_profile'; set: Record<string, string | number | boolean | null>; next: string | null };
 export type ExitNode = { type: 'exit' };
 export type FlowNode = DelayNode | WaitNode | ConditionNode | SplitNode | SendEmailNode | UpdateProfileNode | ExitNode;
@@ -273,8 +285,21 @@ export type FlowStatus = 'draft' | 'live' | 'active' | 'paused' | string;
 export interface Flow {
   id: string; name: string; status: FlowStatus; definition: FlowDefinition;
   version?: number; createdAt?: ISODate; updatedAt?: ISODate; activatedAt?: ISODate | null;
+  /** GET /flows/:id only. `waiting` includes event waits. */
+  runCounts?: { active: number; waiting: number; completed: number; exited: number; failed: number; total: number };
+  lastEnteredAt?: ISODate | null;
+  /** GET /flows/:id only: which template versions this flow version sends. */
+  templateContent?: FlowTemplateContent;
 }
-export interface FlowValidateResult { valid: boolean; errors: (string | { path?: string; message: string })[] }
+export interface FlowTemplatePin { nodeId: string; templateId: string; pinnedVersion: number | null; latestVersion: number | null; stale: boolean }
+/** Drafts are unpinned (`pinned: false`) and always use the latest template content. */
+export interface FlowTemplateContent { flowVersion: number; pinned: boolean; stale: boolean; nodes: FlowTemplatePin[] }
+export interface FlowRefreshResult extends Flow {
+  refreshed: boolean;
+  changes: { nodeId: string; from: number | null; to: number }[];
+  templateContent: FlowTemplateContent;
+}
+export interface FlowValidateResult { valid: boolean; errors: (string | { path?: string; message: string })[]; warnings?: string[] }
 /** ASSUMED: dry-run trace. */
 export interface FlowSimulateResult {
   entered?: boolean;
@@ -288,6 +313,7 @@ export interface FlowReportNode {
   nodeId: string; type?: FlowNodeType; label?: string;
   reached?: number; sent: number; skipped: Record<string, number>;
   delivered?: number; humanClicks: number; botClicks?: number; revenue: number; orders?: number;
+  deferred?: number; failed?: number;
 }
 export interface FlowReport {
   days: number; entered?: number; currency?: string;
@@ -295,10 +321,12 @@ export interface FlowReport {
   holdout: { n: number; converted: number } | null;
   treated?: { n: number; converted: number } | null;
   lift: HoldoutLift | null;
+  holdoutPercent?: number;
+  totals?: { sent: number; revenue: number; orders: number; humanClicks: number };
 }
 export interface FlowExport { relayFlow: 1; name: string; definition: FlowDefinition; templates: unknown[] }
 /** ASSUMED */
-export interface FlowLibraryItem { id: string; name: string; description?: string; definition: FlowDefinition; templates?: unknown[]; tags?: string[] }
+export interface FlowLibraryItem { id: string; name: string; description?: string; definition: FlowDefinition; templates?: unknown[]; tags?: string[]; requires?: string[] }
 
 // ---------- deliverability ----------
 
@@ -341,12 +369,15 @@ export interface Deliverability {
   daily: DeliverabilityDay[];
   byProvider: Partial<Record<MailboxProvider, ProviderStats>>;
   enforcement: EnforcementAction[];
+  /** Today's hard send capacity. `limit` is null when it depends on a platform default the API can't see. */
+  capacity?: { day: string; reserved: number; limit: number | null; remaining: number | null };
 }
 export interface DnsRecord { type: string; host: string; value: string; purpose: string }
 export interface DomainCheck { name: string; pass: boolean; detail?: string; expected?: string; found?: string | null }
 export interface Domain {
   id: string; domain: string; status: 'pending' | 'verified' | 'failed' | string;
   dnsRecords: DnsRecord[]; checks?: DomainCheck[]; verifiedAt?: ISODate | null; dmarcPresent?: boolean; lastCheckedAt?: ISODate | null;
+  returnPathDomain?: string | null; dkimSelector?: string; createdAt?: ISODate;
 }
 export interface DomainVerifyResult { status: string; checks: DomainCheck[] }
 export interface Suppression { email: string; reason: string; createdAt: ISODate; source?: string | null }
@@ -379,6 +410,7 @@ export interface AttributionReport {
   days: number; currency?: string;
   models: AttributionModelResult[];
   shopifyTruth: { revenue: number; orders: number; emailTaggedRevenue?: number | null } | null;
+  ordersConsidered?: number; capped?: boolean; notes?: string[];
 }
 
 export interface PlanTier { upTo: number | null; monthlyPriceCents: number; name: string }
@@ -388,11 +420,11 @@ export interface BillingForecast {
 }
 export interface BillingUsage { period: string; messagedProfiles: number; forecast: BillingForecast }
 /** ASSUMED */
-export interface OrgBilling { period?: string; data: ({ brandId: string; brandName?: string } & Partial<BillingUsage>)[] ; total?: number }
+export interface OrgBilling { period?: string; data: ({ brandId: string; name?: string; brandName?: string } & Partial<BillingUsage>)[] ; total?: number }
 
 export type ExportKind = 'profiles' | 'messages' | 'events' | 'full';
 /** ASSUMED */
-export interface DataExport { id: string; kind: ExportKind; status: 'pending' | 'running' | 'ready' | 'completed' | 'failed' | string; createdAt: ISODate; completedAt?: ISODate | null; sizeBytes?: number | null; error?: string | null }
+export interface DataExport { id: string; kind: ExportKind; status: 'pending' | 'running' | 'ready' | 'completed' | 'failed' | string; createdAt: ISODate; completedAt?: ISODate | null; sizeBytes?: number | null; error?: string | null; rowCount?: number | null; requestedBy?: string | null }
 
 /** ASSUMED */
 export interface AuditEntry {
@@ -405,9 +437,76 @@ export interface AuditEntry {
 export interface Integration {
   type: 'shopify' | string; status: 'connected' | 'disconnected' | 'error' | string; shop?: string | null;
   connectedAt?: ISODate | null;
-  backfill?: { status: string; startedAt?: ISODate | null; completedAt?: ISODate | null; processed?: number; total?: number | null } | null;
+  backfill?: { status: string; stage?: string | null; startedAt?: ISODate | null; completedAt?: ISODate | null; processed?: number; total?: number | null } | null;
   lastWebhookAt?: ISODate | null;
   lastReconciliationAt?: ISODate | null;
   lastReconciliation?: { checked?: number; missing?: number; repaired?: number; detail?: string } | null;
   error?: string | null;
+}
+
+// ---------- analytics dashboard (GET /brands/:id/reports/dashboard|leaderboard|decisions) ----------
+
+export interface DateWindow { from: string; to: string; days: number }
+export interface DashboardTotals {
+  sent: number; delivered: number; hardBounces: number; softBounces: number; policyBlocks: number;
+  complaints: number; unsubscribes: number; humanOpens: number; machineOpens: number; humanClicks: number; botClicks: number;
+  recipients: number; received: number; uniqueHumanOpeners: number; uniqueHumanClickers: number;
+  attributedRevenue: number; attributedOrders: number; storeRevenue: number | null; storeOrders: number | null;
+  newSubscribers: number;
+  deliveredRate: number | null; hardBounceRate: number | null; bounceRate: number | null; complaintRate: number | null;
+  unsubscribeRate: number | null; humanOpenRate: number | null; humanClickRate: number | null;
+  revenuePerRecipient: number | null; attributedShareOfStore: number | null; netSubscriberGrowth: number;
+}
+export interface DashboardDay {
+  date: string; sent: number; delivered: number; hardBounces: number; complaints: number; unsubscribes: number;
+  humanOpens: number; humanClicks: number; attributedRevenue: number; storeRevenue: number; newSubscribers: number;
+}
+export interface ChannelSplit { channel: 'campaign' | 'flow' | 'other'; sent: number; uniqueHumanClickers: number; attributedRevenue: number; attributedOrders: number }
+export interface DashboardReport {
+  range: DateWindow; previousRange: DateWindow; currency: string; subscribedNow: number;
+  current: DashboardTotals; previous: DashboardTotals; daily: DashboardDay[]; channels: ChannelSplit[];
+  definitions: Record<string, string>;
+}
+export interface LeaderRow {
+  id: string; name: string; status: string; sent: number; uniqueHumanClickers: number;
+  attributedRevenue: number; attributedOrders: number; humanClickRate: number | null;
+}
+export interface LeaderboardResponse { range: DateWindow; data: LeaderRow[]; nextCursor: string | null }
+export interface DecisionReason { outcome: 'skipped' | 'deferred' | 'failed'; reason: string; total: number; campaign: number; flow: number; other: number }
+export interface DecisionBreakdown {
+  range: DateWindow;
+  outcomes: { handedOff: number; skipped: number; deferred: number; failed: number; pending: number };
+  reasons: DecisionReason[];
+}
+
+// ---------- platform staff console (GET /admin/*) ----------
+
+export interface AdminOverview {
+  orgs: number; brands: number; pendingReview: number;
+  sendStatus: { paused: number; throttled: number; warming: number };
+  deadJobs24h: number; stuckWebhooks: number;
+  last7d: { sent: number; hardBounces: number; complaints: number; hardBounceRate: number | null; complaintRate: number | null };
+  capacity: { day: string; limit: number; reserved: number; remaining: number; daily: { day: string; reserved: number }[] };
+  thresholds: BreakerThresholds;
+}
+export interface AdminBrand {
+  id: string; name: string; slug: string; createdAt: ISODate;
+  org: { id: string; name: string; kind: OrgKind };
+  reviewStatus: ReviewStatus; reviewNotes: string | null; sendStatus: SendStatus; sendStatusReason: string | null;
+  hasPostalAddress: boolean; domainVerified: boolean; sent7d: number;
+  reviewRequest: { website: string | null; businessDescription: string | null; listSources: string | null; expectedMonthlyVolume: number | null; submittedAt: string | null } | null;
+}
+export interface AdminLane { lane: 'realtime' | 'bulk' | 'maintenance'; queued: number; due: number; running: number; expiredLeases: number; dead24h: number; deadTotal: number; oldestDueSeconds: number | null }
+export interface AdminQueues { lanes: AdminLane[]; deadByKind7d: { kind: string; count: number }[] }
+export interface AdminDeadJob { id: string; lane: string; kind: string; brand: { id: string; name: string } | null; attempts: number; maxAttempts: number; lastError: string | null; createdAt: ISODate; finishedAt: ISODate }
+export interface AdminWebhook { id: string; provider: string; topic: string; account: string; brand: { id: string; name: string } | null; status: 'stuck' | 'error'; error: string | null; receivedAt: ISODate }
+export interface AdminWebhooks extends ListResponse<AdminWebhook> { summary: { provider: string; stuck: number; errors7d: number; oldestPendingSeconds: number | null }[] }
+export interface AdminDeliverabilityRow {
+  brand: { id: string; name: string }; org: { id: string; name: string };
+  sendStatus: SendStatus; sendStatusReason: string | null; sendStatusChangedAt: ISODate;
+  sent: number; deliveredRate: number | null; hardBounceRate: number | null; complaintRate: number | null; blockRate: number | null;
+}
+export interface AdminDeliverability extends ListResponse<AdminDeliverabilityRow> {
+  days: number; thresholds: BreakerThresholds;
+  recentEnforcement: { id: string; brand: { id: string; name: string }; fromStatus: string; toStatus: string; actor: string; reasons: string[]; at: ISODate }[];
 }

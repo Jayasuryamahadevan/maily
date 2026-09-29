@@ -145,7 +145,7 @@ export function startHttpServer(o: HttpOptions): Server {
 
       const sid = req.headers['mcp-session-id'];
       const sessionId = Array.isArray(sid) ? sid[0] : sid;
-      let session = sessionId ? sessions.get(sessionId) : undefined;
+      const session = sessionId ? sessions.get(sessionId) : undefined;
 
       if (session) {
         if (session.keyHash !== sha256(token)) { jsonRpcError(res, 403, 'Session belongs to a different API key'); return; }

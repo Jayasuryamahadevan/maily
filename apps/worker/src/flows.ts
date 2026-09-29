@@ -2,24 +2,16 @@
  * Flow engine: entry (with reentry guard + profile filter), advancement via the pure core
  * interpreter, durable timers (flow_runs.next_run_at), wait-for-event resumption and exits.
  * Every transition is written to flow_run_steps — the trace users see in "Explain".
+ * Condition evaluation and the dry-run simulator live in @relay/db, shared with the API.
  */
-import { step, isHoldout, mayEnter, matchValue, validateFlow, type FlowDefinition, type PropertyFilter, type SegmentGroup } from '@relay/core';
-import { one, many, enqueue, compileSegment, type Queryable } from '@relay/db';
+import { step, isHoldout, mayEnter, type FlowDefinition } from '@relay/core';
+import { one, many, enqueue, profileMatches, matchesWhere, type Queryable } from '@relay/db';
 import type { Ctx } from './context.js';
 import { sendMessage } from './send.js';
 
 const MAX_STEPS_PER_TICK = 25;
 
 interface FlowRow { id: string; brand_id: string; status: string; definition: FlowDefinition; version: number }
-
-const matchesWhere = (props: Record<string, unknown>, where: PropertyFilter[] | undefined, now: Date) =>
-  (where ?? []).every((f) => matchValue(props[f.key], f.op, f.value, now));
-
-export async function profileMatches(q: Queryable, brandId: string, profileId: string, cond: SegmentGroup): Promise<boolean> {
-  const c = compileSegment(cond, 3);
-  const r = await one(q, `SELECT 1 AS ok FROM profiles p WHERE p.brand_id = $1 AND p.id = $2 AND ${c.sql}`, [brandId, profileId, ...c.params]);
-  return !!r;
-}
 
 async function trace(q: Queryable, brandId: string, runId: string, node: string | null, action: string, detail: Record<string, unknown> = {}) {
   await q.query(`INSERT INTO flow_run_steps (run_id, brand_id, node, action, detail) VALUES ($1,$2,$3,$4,$5)`,
@@ -39,7 +31,7 @@ export async function tryEnter(ctx: Ctx, flow: FlowRow, profileId: string, entry
   return ctx.db.tx(async (tx) => {
     // Serialize entries per (flow, profile) so concurrent triggers can't both pass the reentry check.
     await tx.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`${flow.id}:${profileId}`]);
-    const last = await one(tx, `SELECT started_at FROM flow_runs WHERE flow_id = $1 AND profile_id = $2 ORDER BY started_at DESC LIMIT 1`, [flow.id, profileId]);
+    const last = await one(tx, `SELECT started_at FROM flow_runs WHERE brand_id = $1 AND flow_id = $2 AND profile_id = $3 ORDER BY started_at DESC LIMIT 1`, [flow.brand_id, flow.id, profileId]);
     const guard = mayEnter(def.reentry, last ? new Date(last.started_at) : null, now);
     if (!guard.ok) { await reject(tx, flow.brand_id, flow.id, profileId, guard.reason!, trigger.eventId); return null; }
     if (def.profileFilter && !(await profileMatches(tx, flow.brand_id, profileId, def.profileFilter))) {
@@ -59,74 +51,139 @@ export async function tryEnter(ctx: Ctx, flow: FlowRow, profileId: string, entry
   });
 }
 
+/**
+ * Run status transitions. Terminal states (completed/exited/failed) are sticky: every write that
+ * moves a run is guarded by `status IN (LIVE)` so a concurrent exit (processEvent) can never be
+ * undone by an in-flight advance, and a guarded write that touches no row tells the advancer to stop.
+ */
+const LIVE = `('active','waiting','waiting_event')`;
+
+/** The send-node template version pinned on the run's flow version (null = legacy, send latest). */
+export function pinnedTemplateVersion(pins: unknown, nodeId: string): number | null {
+  const v = pins && typeof pins === 'object' ? (pins as Record<string, unknown>)[nodeId] : undefined;
+  return typeof v === 'number' && Number.isInteger(v) && v > 0 ? v : null;
+}
+
 /** Advances a run until it waits, exits, or hits the per-tick step limit. */
-export async function advanceRun(ctx: Ctx, runId: string, opts: { eventArrived?: boolean } = {}) {
+export async function advanceRun(ctx: Ctx, runId: string): Promise<void> {
+  await advance(ctx, runId);
+}
+
+/** 'busy' = another worker holds the lease (the caller may need to know a signal was queued). */
+async function advance(ctx: Ctx, runId: string): Promise<'busy' | 'done'> {
   const { db } = ctx;
   // Lease the run so two workers never advance it concurrently.
   const run = await one(db.pool,
     `UPDATE flow_runs SET locked_until = now() + interval '2 minutes'
-     WHERE id = $1 AND status IN ('active','waiting','waiting_event') AND (locked_until IS NULL OR locked_until < now())
+     WHERE id = $1 AND status IN ${LIVE} AND (locked_until IS NULL OR locked_until < now())
      RETURNING *`, [runId]);
-  if (!run) return;
+  if (!run) {
+    const cur = await one(db.pool, `SELECT status IN ${LIVE} AS live FROM flow_runs WHERE id = $1`, [runId]);
+    return cur?.live ? 'busy' : 'done';
+  }
+  const brandId: string = run.brand_id;
+  const guarded = (sql: string, params: unknown[]) => db.query(sql, [runId, brandId, ...params]).then((r) => (r.rowCount ?? 0) > 0);
   try {
-    const fv = await one(db.pool, `SELECT definition FROM flow_versions WHERE flow_id = $1 AND version = $2`, [run.flow_id, run.flow_version]);
-    const flow = await one(db.pool, `SELECT f.status, b.settings FROM flows f JOIN brands b ON b.id = f.brand_id WHERE f.id = $1`, [run.flow_id]);
-    if (!fv || !flow) return finish(ctx, run, 'failed', 'flow_version_missing');
+    const fv = await one(db.pool, `SELECT definition, template_versions FROM flow_versions WHERE brand_id = $1 AND flow_id = $2 AND version = $3`, [brandId, run.flow_id, run.flow_version]);
+    const flow = await one(db.pool, `SELECT f.status, b.settings FROM flows f JOIN brands b ON b.id = f.brand_id WHERE f.brand_id = $1 AND f.id = $2`, [brandId, run.flow_id]);
+    if (!fv || !flow) { await finish(ctx, run, 'failed', 'flow_version_missing'); return 'done'; }
     if (flow.status === 'paused') {
       // Paused flows keep runs parked; resume re-queues them.
-      await db.query(`UPDATE flow_runs SET next_run_at = now() + interval '15 minutes' WHERE id = $1`, [runId]);
-      return;
+      await guarded(`UPDATE flow_runs SET next_run_at = now() + interval '15 minutes' WHERE id = $1 AND brand_id = $2 AND status IN ${LIVE}`, []);
+      return 'done';
     }
-    if (flow.status === 'archived') return finish(ctx, run, 'exited', 'flow_archived');
+    if (flow.status === 'archived') { await finish(ctx, run, 'exited', 'flow_archived'); return 'done'; }
     const def = fv.definition as FlowDefinition;
 
     let node: string | null = run.node;
     let waitStartedAt: string | undefined = run.wait_started_at ? new Date(run.wait_started_at).toISOString() : undefined;
-    let eventArrived = opts.eventArrived ?? false;
+    // A signal recorded for a step the run has already left can never apply; say so in the trace.
+    if (run.pending_event_node && run.pending_event_node !== node) {
+      await db.query(`UPDATE flow_runs SET pending_event_id = NULL, pending_event_node = NULL WHERE id = $1 AND brand_id = $2`, [runId, brandId]);
+      await trace(db.pool, brandId, runId, run.pending_event_node, 'event_signal_dropped', { eventId: run.pending_event_id, reason: 'run_left_step' });
+    }
+
+    /**
+     * Re-checks, immediately before a side effect, that the run is still live and its flow still
+     * live. An exit or pause that committed before this point stops the run here; one that lands
+     * later can at most race this single step, never resurrect the run for the steps after it.
+     */
+    const mayAct = async (at: string): Promise<boolean> => {
+      const g = await one(db.pool,
+        `UPDATE flow_runs r SET node = $3, status = 'active' FROM flows f
+         WHERE r.id = $1 AND r.brand_id = $2 AND r.status IN ${LIVE} AND f.id = r.flow_id AND f.brand_id = r.brand_id
+         RETURNING f.status`, [runId, brandId, at]);
+      if (!g) return false; // exited/completed concurrently; its trace is already written
+      if (g.status === 'live') return true;
+      await trace(db.pool, brandId, runId, at, 'step_held', { reason: `flow_${g.status}` });
+      if (g.status === 'archived') await finish(ctx, run, 'exited', 'flow_archived');
+      else await guarded(`UPDATE flow_runs SET next_run_at = now() + interval '15 minutes' WHERE id = $1 AND brand_id = $2 AND status IN ${LIVE}`, []);
+      return false;
+    };
 
     for (let i = 0; i < MAX_STEPS_PER_TICK; i++) {
       const now = ctx.now();
       const current = node ? def.nodes[node] : undefined;
       let condResult = false;
-      if (current?.type === 'condition') condResult = await profileMatches(db.pool, run.brand_id, run.profile_id, current.condition);
+      if (current?.type === 'condition') condResult = await profileMatches(db.pool, brandId, run.profile_id, current.condition);
+      // Consume a durably recorded event signal for this wait step (at most once: the row update
+      // is atomic and the node guard prevents applying it to any other step).
+      let eventArrived = false;
+      if (current?.type === 'wait_for_event' && node) {
+        const sig = await one(db.pool,
+          `UPDATE flow_runs r SET pending_event_id = NULL, pending_event_node = NULL
+           FROM (SELECT id, pending_event_id FROM flow_runs WHERE id = $1 AND brand_id = $2 FOR UPDATE) old
+           WHERE r.id = old.id AND r.brand_id = $2 AND r.pending_event_node = $3 AND r.status IN ${LIVE}
+           RETURNING old.pending_event_id`, [runId, brandId, node]);
+        if (sig) {
+          eventArrived = true;
+          await trace(db.pool, brandId, runId, node, 'event_applied', { eventId: sig.pending_event_id });
+        }
+      }
 
       const r = step(def, { node, waitStartedAt, seed: run.seed }, { now, test: () => condResult, eventArrived });
-      eventArrived = false;
 
       switch (r.kind) {
         case 'exit':
-          await trace(db.pool, run.brand_id, runId, node, r.reason === 'exit_node' ? 'exit_node' : 'completed');
-          return finish(ctx, run, 'completed', r.reason);
+          await finish(ctx, run, 'completed', r.reason, { node, action: r.reason === 'exit_node' ? 'exit_node' : 'completed' });
+          return 'done';
         case 'wait':
-          if (!waitStartedAt) await trace(db.pool, run.brand_id, runId, r.node, 'waiting', { until: r.until.toISOString() });
-          await db.query(`UPDATE flow_runs SET status = 'waiting', node = $2, wait_started_at = $3, next_run_at = $4, steps = steps + $5 WHERE id = $1`,
-            [runId, r.node, r.waitStartedAt, r.until, i]);
-          return;
+          if (await guarded(`UPDATE flow_runs SET status = 'waiting', node = $3, wait_started_at = $4, next_run_at = $5, steps = steps + $6 WHERE id = $1 AND brand_id = $2 AND status IN ${LIVE}`,
+            [r.node, r.waitStartedAt, r.until, i]) && !waitStartedAt) {
+            await trace(db.pool, brandId, runId, r.node, 'waiting', { until: r.until.toISOString() });
+          }
+          return 'done';
         case 'wait_event':
-          if (!waitStartedAt) await trace(db.pool, run.brand_id, runId, r.node, 'waiting_for_event', { metric: r.metric, timeoutAt: r.timeoutAt.toISOString() });
-          await db.query(`UPDATE flow_runs SET status = 'waiting_event', node = $2, wait_started_at = $3, wait_metric = $4, next_run_at = $5, steps = steps + $6 WHERE id = $1`,
-            [runId, r.node, r.waitStartedAt, r.metric, r.timeoutAt, i]);
-          return;
+          if (await guarded(`UPDATE flow_runs SET status = 'waiting_event', node = $3, wait_started_at = $4, wait_metric = $5, next_run_at = $6, steps = steps + $7 WHERE id = $1 AND brand_id = $2 AND status IN ${LIVE}`,
+            [r.node, r.waitStartedAt, r.metric, r.timeoutAt, i]) && !waitStartedAt) {
+            await trace(db.pool, brandId, runId, r.node, 'waiting_for_event', { metric: r.metric, timeoutAt: r.timeoutAt.toISOString() });
+          }
+          return 'done';
         case 'goto':
-          await trace(db.pool, run.brand_id, runId, r.node, 'transition', { to: r.next, note: r.note });
+          await trace(db.pool, brandId, runId, r.node, 'transition', { to: r.next, note: r.note });
           node = r.next; waitStartedAt = undefined;
           break;
         case 'update': {
+          if (!(await mayAct(r.node))) return 'done';
           await db.query(`UPDATE profiles SET properties = properties || $3::jsonb WHERE brand_id = $1 AND id = $2`,
-            [run.brand_id, run.profile_id, JSON.stringify(r.set)]);
-          await db.query(`INSERT INTO dirty_profiles (brand_id, profile_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, [run.brand_id, run.profile_id]);
-          await trace(db.pool, run.brand_id, runId, r.node, 'profile_updated', { set: r.set });
+            [brandId, run.profile_id, JSON.stringify(r.set)]);
+          await db.query(`INSERT INTO dirty_profiles (brand_id, profile_id) VALUES ($1,$2) ON CONFLICT DO NOTHING`, [brandId, run.profile_id]);
+          await trace(db.pool, brandId, runId, r.node, 'profile_updated', { set: r.set });
           node = r.next; waitStartedAt = undefined;
           break;
         }
         case 'send': {
-          if (def.profileFilter && !(await profileMatches(db.pool, run.brand_id, run.profile_id, def.profileFilter))) {
-            await trace(db.pool, run.brand_id, runId, r.node, 'exited', { reason: 'profile_filter_no_longer_matches' });
-            return finish(ctx, run, 'exited', 'profile_filter');
+          if (def.profileFilter && !(await profileMatches(db.pool, brandId, run.profile_id, def.profileFilter))) {
+            await finish(ctx, run, 'exited', 'profile_filter', { node: r.node, action: 'exited', detail: { reason: 'profile_filter_no_longer_matches' } });
+            return 'done';
           }
+          if (!(await mayAct(r.node))) return 'done';
           const out = await sendMessage(ctx, {
-            brandId: run.brand_id, profileId: run.profile_id, kind: 'marketing',
+            brandId, profileId: run.profile_id, kind: 'marketing',
             templateId: r.action.templateId, subject: r.action.subject, preheader: r.action.preheader,
+            // The content a human published with this flow version (see migration 0017).
+            templateVersion: pinnedTemplateVersion(fv.template_versions, r.node),
+            topicId: r.action.topicId,
             // Omission means the safe brand default, never “no cooldown”. A node may explicitly
             // set 0 only when a marketer consciously disables smart sending for that email.
             smartSendingHours: r.action.smartSendingHours ?? Number(flow.settings?.smartSendingHours ?? 16), holdout: run.holdout,
@@ -134,26 +191,39 @@ export async function advanceRun(ctx: Ctx, runId: string, opts: { eventArrived?:
             source: { flowId: run.flow_id, flowRunId: runId, flowNode: r.node },
             eventContext: run.trigger_context,
           });
-          await trace(db.pool, run.brand_id, runId, r.node, `email_${out.outcome}`, { messageId: out.messageId, reason: out.reason ?? null });
+          await trace(db.pool, brandId, runId, r.node, `email_${out.outcome}`, { messageId: out.messageId, reason: out.reason ?? null });
           if (out.outcome === 'deferred') {
-            await db.query(`UPDATE flow_runs SET status = 'waiting', node = $2, next_run_at = $3 WHERE id = $1`, [runId, r.node, out.until]);
-            return;
+            await guarded(`UPDATE flow_runs SET status = 'waiting', node = $3, next_run_at = $4 WHERE id = $1 AND brand_id = $2 AND status IN ${LIVE}`, [r.node, out.until]);
+            return 'done';
           }
           node = r.next; waitStartedAt = undefined;
           break;
         }
       }
-      await db.query(`UPDATE flow_runs SET node = $2, wait_started_at = NULL, status = 'active' WHERE id = $1`, [runId, node]);
+      // A run that ended concurrently (e.g. an exit event) stops here instead of being resurrected.
+      if (!(await guarded(`UPDATE flow_runs SET node = $3, wait_started_at = NULL, status = 'active' WHERE id = $1 AND brand_id = $2 AND status IN ${LIVE}`, [node]))) return 'done';
     }
     // Step budget exhausted: continue on the next tick (keeps one run from monopolizing a worker).
-    await db.query(`UPDATE flow_runs SET next_run_at = now(), node = $2 WHERE id = $1`, [runId, node]);
+    await guarded(`UPDATE flow_runs SET next_run_at = now(), node = $3 WHERE id = $1 AND brand_id = $2 AND status IN ${LIVE}`, [node]);
+    return 'done';
   } finally {
-    await db.query(`UPDATE flow_runs SET locked_until = NULL WHERE id = $1`, [runId]);
+    // A signal recorded while we held the lease is picked up by the next flow-timers tick.
+    await db.query(
+      `UPDATE flow_runs SET locked_until = NULL,
+         next_run_at = CASE WHEN pending_event_id IS NOT NULL AND status IN ${LIVE} THEN now() ELSE next_run_at END
+       WHERE id = $1 AND brand_id = $2`, [runId, brandId]);
   }
 }
 
-async function finish(ctx: Ctx, run: { id: string }, status: 'completed' | 'exited' | 'failed', reason: string) {
-  await ctx.db.query(`UPDATE flow_runs SET status = $2, exit_reason = $3, finished_at = now(), next_run_at = NULL WHERE id = $1`, [run.id, status, reason]);
+/** Ends a live run; a no-op (returns false) if it already ended. The trace is written only on success. */
+async function finish(ctx: Ctx, run: { id: string; brand_id: string }, status: 'completed' | 'exited' | 'failed', reason: string,
+  t?: { node: string | null; action: string; detail?: Record<string, unknown> }): Promise<boolean> {
+  const r = await ctx.db.query(
+    `UPDATE flow_runs SET status = $3, exit_reason = $4, finished_at = now(), next_run_at = NULL, pending_event_id = NULL, pending_event_node = NULL
+     WHERE id = $1 AND brand_id = $2 AND status IN ${LIVE}`, [run.id, run.brand_id, status, reason]);
+  const done = (r.rowCount ?? 0) > 0;
+  if (done && t) await trace(ctx.db.pool, run.brand_id, run.id, t.node, t.action, t.detail ?? {});
+  return done;
 }
 
 /** Handles a newly ingested event: exits, wait resumption, then new entries. */
@@ -164,26 +234,40 @@ export async function processEvent(ctx: Ctx, brandId: string, eventId: string, p
   const props = ev.properties as Record<string, unknown>;
   const now = ctx.now();
 
-  // 1. Exit conditions on active runs (e.g. Placed Order ends abandoned-cart).
+  // 1. Exit conditions on active runs (e.g. Placed Order ends abandoned-cart). The exit applies
+  //    even while another worker is advancing the run: terminal status is sticky, so that
+  //    advance stops at its next guarded write / pre-send check instead of mailing on.
   const active = await many(db.pool,
-    `SELECT r.id, fv.definition FROM flow_runs r JOIN flow_versions fv ON fv.flow_id = r.flow_id AND fv.version = r.flow_version
-     WHERE r.brand_id = $1 AND r.profile_id = $2 AND r.status IN ('active','waiting','waiting_event')`, [brandId, profileId]);
+    `SELECT r.id, r.brand_id, fv.definition FROM flow_runs r
+     JOIN flow_versions fv ON fv.brand_id = r.brand_id AND fv.flow_id = r.flow_id AND fv.version = r.flow_version
+     WHERE r.brand_id = $1 AND r.profile_id = $2 AND r.status IN ${LIVE}`, [brandId, profileId]);
   for (const r of active) {
     const def = r.definition as FlowDefinition;
     const hit = (def.exitOn ?? []).find((x) => x.metric === metric && matchesWhere(props, x.where, now));
-    if (hit) {
-      await trace(db.pool, brandId, r.id, null, 'exited', { reason: `exit_on:${metric}`, eventId });
-      await finish(ctx, r, 'exited', `exit_on:${metric}`);
-    }
+    if (hit) await finish(ctx, r, 'exited', `exit_on:${metric}`, { node: null, action: 'exited', detail: { reason: `exit_on:${metric}`, eventId } });
   }
 
-  // 2. Resume runs waiting for this event.
+  // 2. Resume runs waiting for this event. The signal is recorded on the run first, so it survives
+  //    another worker holding the run's lease (applied when the lease frees) and a crash here.
+  //    Redelivery of the same event is a no-op: a run records each event at most once.
   const waiting = await many(db.pool,
-    `SELECT r.id, r.node, fv.definition FROM flow_runs r JOIN flow_versions fv ON fv.flow_id = r.flow_id AND fv.version = r.flow_version
+    `SELECT r.id, r.node, fv.definition FROM flow_runs r
+     JOIN flow_versions fv ON fv.brand_id = r.brand_id AND fv.flow_id = r.flow_id AND fv.version = r.flow_version
      WHERE r.brand_id = $1 AND r.profile_id = $2 AND r.status = 'waiting_event' AND r.wait_metric = $3`, [brandId, profileId, metric]);
   for (const w of waiting) {
     const n = (w.definition as FlowDefinition).nodes[w.node];
-    if (n?.type === 'wait_for_event' && matchesWhere(props, n.where, now)) await advanceRun(ctx, w.id, { eventArrived: true });
+    if (n?.type !== 'wait_for_event' || !matchesWhere(props, n.where, now)) continue;
+    const seen = await one(db.pool,
+      `SELECT 1 FROM flow_run_steps WHERE run_id = $1 AND brand_id = $2 AND action = 'event_received' AND detail->>'eventId' = $3 LIMIT 1`, [w.id, brandId, eventId]);
+    if (seen) continue;
+    const recorded = await one(db.pool,
+      `UPDATE flow_runs SET pending_event_id = $3, pending_event_node = $4, next_run_at = now()
+       WHERE id = $1 AND brand_id = $2 AND status = 'waiting_event' AND node = $4 RETURNING id`, [w.id, brandId, eventId, w.node]);
+    if (!recorded) continue; // the run moved on or ended since the select
+    await trace(db.pool, brandId, w.id, w.node, 'event_received', { eventId, metric });
+    if ((await advance(ctx, w.id)) === 'busy') {
+      await trace(db.pool, brandId, w.id, w.node, 'event_queued', { eventId, reason: 'run_leased' });
+    }
   }
 
   // 3. New entries for event-triggered flows.
@@ -210,41 +294,4 @@ export async function processListJoined(ctx: Ctx, brandId: string, listId: strin
     `SELECT id, brand_id, status, definition, version FROM flows WHERE brand_id = $1 AND status = 'live' AND trigger_type = 'list_joined' AND trigger_key = $2`,
     [brandId, listId]);
   for (const f of flows) for (const pid of profileIds) await tryEnter(ctx, f, pid, `list:${listId}:${pid}`);
-}
-
-/**
- * Dry run: walks a flow for a profile without sending or persisting, evaluating conditions
- * against current data and treating delays as elapsed. Returns the path taken.
- */
-export async function simulateFlow(q: Queryable, brandId: string, definition: unknown, profileId: string) {
-  const def = validateFlow(definition);
-  const out: { node: string | null; action: string; detail?: unknown }[] = [];
-  const last = await one(q, `SELECT max(sent_at) AS at FROM messages WHERE brand_id = $1 AND profile_id = $2 AND kind = 'marketing' AND status IN ('sent','delivered')`, [brandId, profileId]);
-  if (def.profileFilter && !(await profileMatches(q, brandId, profileId, def.profileFilter))) {
-    return { entered: false, reason: 'profile_filter', path: out };
-  }
-  let node = def.entry;
-  const seed = Math.floor(Math.random() * 2 ** 31);
-  for (let i = 0; i < 200 && node; i++) {
-    const n = def.nodes[node]!;
-    let cond = false;
-    if (n.type === 'condition') cond = await profileMatches(q, brandId, profileId, n.condition);
-    const r = step(def, { node, waitStartedAt: new Date(0).toISOString(), seed }, { now: new Date(), test: () => cond, eventArrived: false });
-    if (r.kind === 'exit') { out.push({ node, action: 'exit' }); break; }
-    if (r.kind === 'send') {
-      out.push({ node, action: 'would_send', detail: { templateId: r.action.templateId, subject: r.action.subject,
-        lastMarketingHoursAgo: last?.at ? Number(((Date.now() - new Date(last.at).getTime()) / 3_600_000).toFixed(1)) : null } });
-      node = r.next; continue;
-    }
-    if (r.kind === 'update') { out.push({ node, action: 'would_update_profile', detail: r.set }); node = r.next; continue; }
-    if (r.kind === 'goto') { out.push({ node, action: 'transition', detail: r.note }); node = r.next; continue; }
-    if (r.kind === 'wait_event') {
-      out.push({ node, action: 'wait_for_event', detail: `assumes timeout (${r.metric} not received)` });
-      const w = def.nodes[node]!;
-      node = w.type === 'wait_for_event' ? w.onTimeout : null; continue;
-    }
-    out.push({ node, action: 'wait', detail: 'delay treated as elapsed' });
-    node = n.type === 'delay' ? n.next : null;
-  }
-  return { entered: true, holdoutPercent: def.holdoutPercent ?? 0, path: out };
 }

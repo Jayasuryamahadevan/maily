@@ -14,10 +14,19 @@ import { loadConfig } from './config.js';
 import { createAppCtx } from './context.js';
 import { installErrorHandler, registry } from './http.js';
 import { installDistributedRateLimit } from './rate-limit.js';
+import { installIdempotency } from './idempotency.js';
 import authRoutes from './routes/auth.js';
 import contentRoutes from './routes/content.js';
 import orgRoutes from './routes/orgs.js';
 import profileRoutes from './routes/profiles.js';
+import campaignsRoutes from './routes/campaigns.js';
+import flowsRoutes from './routes/flows.js';
+import deliverabilityRoutes from './routes/deliverability.js';
+import publicRoutes from './routes/public.js';
+import integrationsRoutes from './routes/integrations.js';
+import reportsRoutes from './routes/reports.js';
+import adminRoutes from './routes/admin.js';
+import subscriptionTopicRoutes from './routes/subscription-topics.js';
 
 export async function buildApp() {
   const cfg = loadConfig();
@@ -39,6 +48,7 @@ export async function buildApp() {
   // stable principal (rather than falling back to a shared NAT/IP address).
   installAuth(app, ctx);
   installDistributedRateLimit(app, ctx);
+  installIdempotency(app, ctx);
   await app.register(swagger, {
     openapi: { info: { title: 'Relay API', version: '0.1.0' } },
   });
@@ -72,6 +82,14 @@ export async function buildApp() {
   await app.register(orgRoutes, ctx);
   await app.register(profileRoutes, ctx);
   await app.register(contentRoutes, ctx);
+  await app.register(subscriptionTopicRoutes, ctx);
+  await app.register(campaignsRoutes, ctx);
+  await app.register(flowsRoutes, ctx);
+  await app.register(deliverabilityRoutes, ctx);
+  await app.register(publicRoutes, ctx);
+  await app.register(integrationsRoutes, ctx);
+  await app.register(reportsRoutes, ctx);
+  await app.register(adminRoutes, ctx);
 
   app.addHook('onClose', async () => {
     await Promise.all([ctx.db.end(), ctx.sys.end()]);

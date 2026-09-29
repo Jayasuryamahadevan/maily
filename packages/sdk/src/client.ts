@@ -218,19 +218,19 @@ export class BrandClient {
   }
 
   get = () => this.c.get<T.Brand>(this.p);
-  update = (patch: Partial<T.Brand>) => this.c.patch<T.Brand>(this.p, patch);
+  update = (patch: T.BrandUpdate) => this.c.patch<T.Brand>(this.p, patch);
 
   readonly profiles = {
-    list: (q: T.PageParams & { q?: string } = {}) => this.c.get<T.Page<T.Profile>>(`${this.p}/profiles`, q as Q),
-    search: (q: string, page: T.PageParams = {}) => this.c.get<T.Page<T.Profile>>(`${this.p}/profiles`, { ...page, q }),
+    list: (q: T.PageParams & { q?: string } = {}) => this.c.get<T.Page<T.ProfileSummary>>(`${this.p}/profiles`, q as Q),
+    search: (q: string, page: T.PageParams = {}) => this.c.get<T.Page<T.ProfileSummary>>(`${this.p}/profiles`, { ...page, q }),
     get: (id: string) => this.c.get<T.Profile>(`${this.p}/profiles/${enc(id)}`),
-    upsert: (body: T.ProfileUpsert, o?: { idempotencyKey?: string }) => this.c.post<T.Profile>(`${this.p}/profiles`, body, o),
+    upsert: (body: T.ProfileUpsert, o?: { idempotencyKey?: string }) => this.c.post<T.ProfileUpsertResult>(`${this.p}/profiles`, body, o),
     update: (id: string, patch: Partial<T.ProfileUpsert>) => this.c.patch<T.Profile>(`${this.p}/profiles/${enc(id)}`, patch),
-    erase: (id: string) => this.c.del(`${this.p}/profiles/${enc(id)}`),
-    timeline: (id: string, q: { limit?: number } = {}) => this.c.get<T.Page<T.TimelineItem>>(`${this.p}/profiles/${enc(id)}/timeline`, q),
+    erase: (id: string) => this.c.del<T.ProfileErasure>(`${this.p}/profiles/${enc(id)}`),
+    timeline: (id: string, q: T.PageParams = {}) => this.c.get<T.Page<T.TimelineItem>>(`${this.p}/profiles/${enc(id)}/timeline`, q as Q),
     explain: (id: string) => this.c.get<T.ProfileExplanation>(`${this.p}/profiles/${enc(id)}/explain`),
-    unsubscribe: (id: string) => this.c.post<unknown>(`${this.p}/profiles/${enc(id)}/unsubscribe`),
-    revertMerge: (mergeId: string) => this.c.post<unknown>(`${this.p}/profile-merges/${enc(mergeId)}/revert`),
+    unsubscribe: (id: string) => this.c.post<{ ok: true }>(`${this.p}/profiles/${enc(id)}/unsubscribe`),
+    revertMerge: (mergeId: string) => this.c.post<{ ok: true }>(`${this.p}/profile-merges/${enc(mergeId)}/revert`),
   };
 
   readonly events = {
@@ -238,7 +238,7 @@ export class BrandClient {
       this.c.post<T.TrackResult>(`${this.p}/events`, e, { idempotencyKey: o?.idempotencyKey ?? e.idempotencyKey }),
     batch: (events: T.TrackEvent[], o?: { idempotencyKey?: string }) => {
       if (events.length > 1000) throw new RangeError('events.batch accepts at most 1000 events');
-      return this.c.post<{ data: T.TrackResult[] } & Record<string, unknown>>(`${this.p}/events/batch`, { events }, o);
+      return this.c.post<T.TrackBatchResult>(`${this.p}/events/batch`, { events }, o);
     },
   };
 
@@ -248,7 +248,7 @@ export class BrandClient {
     create: (body: { name: string; doubleOptIn?: boolean }) => this.c.post<T.List>(`${this.p}/lists`, body),
     update: (id: string, patch: { name?: string; doubleOptIn?: boolean }) => this.c.patch<T.List>(`${this.p}/lists/${enc(id)}`, patch),
     delete: (id: string) => this.c.del(`${this.p}/lists/${enc(id)}`),
-    addMembers: (id: string, profileIds: string[]) => this.c.post<unknown>(`${this.p}/lists/${enc(id)}/members`, { profileIds }),
+    addMembers: (id: string, profileIds: string[]) => this.c.post<T.ListMembersResult>(`${this.p}/lists/${enc(id)}/members`, { profileIds }),
     removeMember: (id: string, profileId: string) => this.c.del(`${this.p}/lists/${enc(id)}/members/${enc(profileId)}`),
   };
 
@@ -259,16 +259,16 @@ export class BrandClient {
     update: (id: string, patch: { name?: string; definition?: T.SegmentGroup }) => this.c.patch<T.Segment>(`${this.p}/segments/${enc(id)}`, patch),
     delete: (id: string) => this.c.del(`${this.p}/segments/${enc(id)}`),
     preview: (definition: T.SegmentGroup) => this.c.post<T.SegmentPreview>(`${this.p}/segments/preview`, { definition }),
-    members: (id: string, q: T.PageParams = {}) => this.c.get<T.Page<T.Profile>>(`${this.p}/segments/${enc(id)}/members`, q as Q),
+    members: (id: string, q: T.PageParams = {}) => this.c.get<T.Page<T.ProfileSummary>>(`${this.p}/segments/${enc(id)}/members`, q as Q),
   };
 
   readonly templates = {
-    list: (q: T.PageParams = {}) => this.c.get<T.Page<T.Template>>(`${this.p}/templates`, q as Q),
+    list: (q: T.PageParams = {}) => this.c.get<T.Page<T.TemplateSummary>>(`${this.p}/templates`, q as Q),
     get: (id: string) => this.c.get<T.Template>(`${this.p}/templates/${enc(id)}`),
     create: (body: T.TemplateCreate) => this.c.post<T.Template>(`${this.p}/templates`, body),
     update: (id: string, patch: Partial<T.TemplateCreate>) => this.c.patch<T.Template>(`${this.p}/templates/${enc(id)}`, patch),
     delete: (id: string) => this.c.del(`${this.p}/templates/${enc(id)}`),
-    versions: (id: string) => this.c.get<T.Page<T.Template>>(`${this.p}/templates/${enc(id)}/versions`),
+    versions: (id: string) => this.c.get<T.Page<T.TemplateVersion>>(`${this.p}/templates/${enc(id)}/versions`),
     render: (body: T.RenderRequest) => this.c.post<T.RenderResult>(`${this.p}/templates/render`, body),
   };
 
@@ -281,30 +281,34 @@ export class BrandClient {
     preflight: (id: string) => this.c.post<T.Preflight>(`${this.p}/campaigns/${enc(id)}/preflight`),
     testSend: (id: string, emails: string[]) => {
       if (emails.length > 5) throw new RangeError('testSend accepts at most 5 addresses');
-      return this.c.post<unknown>(`${this.p}/campaigns/${enc(id)}/test-send`, { emails });
+      return this.c.post<T.TestSendResult>(`${this.p}/campaigns/${enc(id)}/test-send`, { emails });
     },
     /** Without the `campaigns:send` scope the campaign becomes `pending_approval` (a human approves). */
     schedule: (id: string, body: { sendAt?: string } = {}) => this.c.post<T.Campaign>(`${this.p}/campaigns/${enc(id)}/schedule`, body),
     approve: (id: string) => this.c.post<T.Campaign>(`${this.p}/campaigns/${enc(id)}/approve`),
+    /** Needs `campaigns:write` only: stopping mail is always allowed. */
     pause: (id: string) => this.c.post<T.Campaign>(`${this.p}/campaigns/${enc(id)}/pause`),
+    /** Needs `campaigns:send` (releases real mail). */
     resume: (id: string) => this.c.post<T.Campaign>(`${this.p}/campaigns/${enc(id)}/resume`),
+    /** Needs `campaigns:send`: cancelling is terminal and discards a human's schedule/approval. */
     cancel: (id: string) => this.c.post<T.Campaign>(`${this.p}/campaigns/${enc(id)}/cancel`),
     report: (id: string) => this.c.get<T.CampaignReport>(`${this.p}/campaigns/${enc(id)}/report`),
   };
 
   readonly flows = {
     list: (q: T.PageParams & { status?: string } = {}) => this.c.get<T.Page<T.Flow>>(`${this.p}/flows`, q as Q),
-    get: (id: string) => this.c.get<T.Flow>(`${this.p}/flows/${enc(id)}`),
+    get: (id: string) => this.c.get<T.FlowDetail>(`${this.p}/flows/${enc(id)}`),
     create: (body: { name: string; definition: T.FlowDefinition }) => this.c.post<T.Flow>(`${this.p}/flows`, body),
     update: (id: string, patch: { name?: string; definition?: T.FlowDefinition }) => this.c.patch<T.Flow>(`${this.p}/flows/${enc(id)}`, patch),
-    delete: (id: string) => this.c.del(`${this.p}/flows/${enc(id)}`),
+    /** Archives instead of deleting when the flow has runs. */
+    delete: (id: string) => this.c.del<T.FlowDeleteResult>(`${this.p}/flows/${enc(id)}`),
     validate: (definition: unknown) => this.c.post<T.FlowValidation>(`${this.p}/flows/validate`, { definition }),
     simulate: (id: string, body: T.FlowSimulateRequest) => this.c.post<T.FlowSimulation>(`${this.p}/flows/${enc(id)}/simulate`, body),
     runs: (id: string, q: T.FlowRunQuery = {}) => this.c.get<T.Page<T.FlowRun>>(`${this.p}/flows/${enc(id)}/runs`, q as Q),
-    run: (runId: string) => this.c.get<T.FlowRun>(`${this.p}/flow-runs/${enc(runId)}`),
+    run: (runId: string) => this.c.get<T.FlowRunDetail>(`${this.p}/flow-runs/${enc(runId)}`),
     report: (id: string, q: Days = {}) => this.c.get<T.FlowReport>(`${this.p}/flows/${enc(id)}/report`, q),
     export: (id: string) => this.c.get<T.FlowExport>(`${this.p}/flows/${enc(id)}/export`),
-    import: (data: T.FlowExport) => this.c.post<T.Flow>(`${this.p}/flows/import`, data),
+    import: (data: T.FlowExport) => this.c.post<T.FlowImportResult>(`${this.p}/flows/import`, data),
     library: () => this.c.get<T.Page<T.FlowLibraryItem>>(`${this.p}/flow-library`),
     /** Requires `flows:activate`. */
     activate: (id: string) => this.c.post<T.Flow>(`${this.p}/flows/${enc(id)}/activate`),
@@ -313,14 +317,15 @@ export class BrandClient {
 
   readonly deliverability = {
     get: (q: Days = {}) => this.c.get<T.Deliverability>(`${this.p}/deliverability`, q),
-    resume: (reason: string) => this.c.post<unknown>(`${this.p}/deliverability/resume`, { reason }),
+    /** Human sessions only; API keys get 403. */
+    resume: (reason: string) => this.c.post<T.DeliverabilityResumeResult>(`${this.p}/deliverability/resume`, { reason }),
     domains: () => this.c.get<T.Page<T.Domain>>(`${this.p}/domains`),
     addDomain: (domain: string) => this.c.post<T.Domain>(`${this.p}/domains`, { domain }),
     verifyDomain: (id: string) => this.c.post<T.DomainVerification>(`${this.p}/domains/${enc(id)}/verify`),
   };
 
   readonly suppressions = {
-    list: (q: T.PageParams = {}) => this.c.get<T.Page<T.Suppression>>(`${this.p}/suppressions`, q as Q),
+    list: (q: T.SuppressionQuery = {}) => this.c.get<T.Page<T.Suppression>>(`${this.p}/suppressions`, q as Q),
     add: (email: string) => this.c.post<T.Suppression>(`${this.p}/suppressions`, { email, reason: 'manual' }),
     remove: (email: string) => this.c.del(`${this.p}/suppressions/${enc(email)}`),
   };
@@ -335,6 +340,6 @@ export class BrandClient {
   };
 
   readonly audit = {
-    list: (q: T.PageParams = {}) => this.c.get<T.Page<T.AuditEntry>>(`${this.p}/audit`, q as Q),
+    list: (q: T.AuditQuery = {}) => this.c.get<T.Page<T.AuditEntry>>(`${this.p}/audit`, q as Q),
   };
 }

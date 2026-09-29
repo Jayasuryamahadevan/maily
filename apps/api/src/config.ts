@@ -1,3 +1,5 @@
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 const req = (k: string): string => {
   const v = process.env[k];
   if (!v) throw new Error(`Missing required env var ${k}`);
@@ -29,7 +31,6 @@ export function loadConfig() {
     secureCookies: (process.env.WEB_PUBLIC_URL ?? '').startsWith('https://'),
     staffEmails: (process.env.RELAY_STAFF_EMAILS ?? '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean),
     mailProvider: process.env.MAIL_PROVIDER ?? 'smtp',
-    devLogLoginLinks: process.env.NODE_ENV !== 'production',
     shopify: {
       apiKey: process.env.SHOPIFY_API_KEY ?? '',
       apiSecret: process.env.SHOPIFY_API_SECRET ?? '',
@@ -41,8 +42,13 @@ export function loadConfig() {
       rpName: process.env.WEBAUTHN_RP_NAME ?? 'Relay',
       origin: process.env.WEBAUTHN_ORIGIN ?? 'http://localhost:3000',
     },
-    exportDir: process.env.EXPORT_DIR ?? './data/exports',
+    // Relative paths resolve against the repo root: API and worker run from different package dirs
+    // under `pnpm dev`, and must agree on where export files live.
+    exportDir: resolve(fileURLToPath(new URL('../../../', import.meta.url)), process.env.EXPORT_DIR ?? 'data/exports'),
     maxBrandDailySendLimit: boundedInt('RELAY_MAX_BRAND_DAILY_SEND_LIMIT', 50_000, 1, 100_000_000),
+    // Same variables and defaults as the worker, so preflight and deliverability report the caps it enforces.
+    platformDailySendLimit: boundedInt('RELAY_PLATFORM_DAILY_SEND_LIMIT', 100_000, 1, 100_000_000),
+    defaultBrandDailySendLimit: boundedInt('RELAY_DEFAULT_BRAND_DAILY_SEND_LIMIT', 10_000, 1, 10_000_000),
   };
   if (process.env.NODE_ENV === 'production') {
     for (const [name, value] of Object.entries({ API_PUBLIC_URL: cfg.apiUrl, WEB_PUBLIC_URL: cfg.webUrl, TRACKING_PUBLIC_URL: cfg.trackingUrl })) {

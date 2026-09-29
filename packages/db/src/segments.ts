@@ -53,33 +53,91 @@ export async function evaluateSegmentFull(q: Queryable, seg: SegmentRow) {
   await q.query(`UPDATE segments SET member_count = $2, last_full_eval_at = now(), last_eval_ms = $3, eval_status = 'ready', eval_error = NULL WHERE id = $1`,
     [seg.id, count!.n, ms]);
   await enqueueEntries(q, seg, entered.map((r) => r.profile_id));
-  return { members: count!.n as number, entered: entered.length, exited: exited.rowCount ?? 0, ms };
+  // Segments defined in terms of this one are now stale: cascade a full evaluation to them (after
+  // this transaction commits they read the new membership; the dedupe key merges with queued work).
+  let dependents = 0;
+  if (entered.length || exited.rowCount) {
+    const deps = await many(q,
+      `SELECT id FROM segments WHERE brand_id = $1 AND id <> $2
+         AND jsonb_path_exists(definition, '$.** ? (@.type == "segment" && @.id == $id)', jsonb_build_object('id', $2::text))`,
+      [seg.brand_id, seg.id]);
+    for (const d of deps) {
+      await enqueue(q, 'segment.evaluate', { segmentId: d.id }, { brandId: seg.brand_id, lane: 'bulk', dedupeKey: d.id, runAt: new Date(Date.now() + 1_000) });
+    }
+    dependents = deps.length;
+  }
+  return { members: count!.n as number, entered: entered.length, exited: exited.rowCount ?? 0, ms, dependents };
 }
 
-/** Re-evaluates the given profiles against every segment of the brand. */
-export async function evaluateSegmentsForProfiles(q: Queryable, brandId: string, profileIds: string[]) {
-  if (profileIds.length === 0) return { entered: 0, exited: 0 };
-  const segs = await many<SegmentRow>(q, `SELECT id, brand_id, name, definition, time_relative FROM segments WHERE brand_id = $1 ORDER BY created_at`, [brandId]);
-  let entered = 0, exited = 0;
-  for (const seg of segs) {
-    const c = compileSegment(seg.definition, 4);
-    const now = await many(q,
-      `SELECT p.id FROM profiles p WHERE p.brand_id = $1 AND p.id = ANY($2::uuid[]) AND p.merged_into IS NULL AND $3::uuid IS NOT NULL AND ${c.sql}`,
-      [brandId, profileIds, seg.id, ...c.params]);
-    const nowIds = now.map((r) => r.id as string);
-    const ins = await many(q,
-      `INSERT INTO segment_members (brand_id, segment_id, profile_id) SELECT $1, $2, unnest($3::uuid[]) ON CONFLICT DO NOTHING RETURNING profile_id`,
-      [brandId, seg.id, nowIds]);
-    const del = await q.query(
-      `DELETE FROM segment_members WHERE segment_id = $1 AND profile_id = ANY($2::uuid[]) AND NOT (profile_id = ANY($3::uuid[]))`,
-      [seg.id, profileIds, nowIds]);
-    if (ins.length || del.rowCount) {
-      await q.query(`UPDATE segments SET member_count = GREATEST(0, member_count + $2 - $3) WHERE id = $1`, [seg.id, ins.length, del.rowCount ?? 0]);
+/**
+ * Orders segments so that every segment comes after the segments it references (Kahn's algorithm,
+ * ties broken by the input order). Cycles are rejected on save; any that exist anyway (legacy rows)
+ * are appended in input order rather than dropped.
+ */
+export function orderByDependencies<T extends { id: string; definition: SegmentGroup }>(segs: T[]): T[] {
+  const byId = new Map(segs.map((s) => [s.id, s]));
+  const deps = new Map(segs.map((s) => {
+    let d: string[] = [];
+    try { d = [...dependencies(s.definition)].filter((id) => id !== s.id && byId.has(id)); } catch { /* malformed: no deps */ }
+    return [s.id, new Set(d)];
+  }));
+  const out: T[] = [];
+  const done = new Set<string>();
+  let progress = true;
+  while (progress && out.length < segs.length) {
+    progress = false;
+    for (const s of segs) {
+      if (done.has(s.id) || [...deps.get(s.id)!].some((d) => !done.has(d))) continue;
+      out.push(s); done.add(s.id); progress = true;
     }
-    await enqueueEntries(q, seg, ins.map((r) => r.profile_id));
-    entered += ins.length; exited += del.rowCount ?? 0;
   }
-  return { entered, exited };
+  for (const s of segs) if (!done.has(s.id)) out.push(s);
+  return out;
+}
+
+/**
+ * Re-evaluates the given profiles against every segment of the brand, dependencies first so a
+ * segment that references another sees that segment's updated membership in the same pass.
+ * One broken segment (e.g. a legacy definition the compiler rejects) is isolated with a savepoint
+ * and marked eval_status = 'error'; the brand's other segments still evaluate. Must run inside a
+ * transaction (the worker's dirty-profile pass does).
+ */
+export async function evaluateSegmentsForProfiles(q: Queryable, brandId: string, profileIds: string[]) {
+  if (profileIds.length === 0) return { entered: 0, exited: 0, failed: [] as string[] };
+  const segs = orderByDependencies(await many<SegmentRow>(q,
+    `SELECT id, brand_id, name, definition, time_relative FROM segments WHERE brand_id = $1 ORDER BY created_at, id`, [brandId]));
+  let entered = 0, exited = 0;
+  const failed: string[] = [];
+  for (const seg of segs) {
+    await q.query('SAVEPOINT relay_segment_eval');
+    try {
+      const c = compileSegment(seg.definition, 4);
+      const now = await many(q,
+        `SELECT p.id FROM profiles p WHERE p.brand_id = $1 AND p.id = ANY($2::uuid[]) AND p.merged_into IS NULL AND $3::uuid IS NOT NULL AND ${c.sql}`,
+        [brandId, profileIds, seg.id, ...c.params]);
+      const nowIds = now.map((r) => r.id as string);
+      const ins = await many(q,
+        `INSERT INTO segment_members (brand_id, segment_id, profile_id) SELECT $1, $2, unnest($3::uuid[]) ON CONFLICT DO NOTHING RETURNING profile_id`,
+        [brandId, seg.id, nowIds]);
+      const del = await q.query(
+        `DELETE FROM segment_members WHERE segment_id = $1 AND profile_id = ANY($2::uuid[]) AND NOT (profile_id = ANY($3::uuid[]))`,
+        [seg.id, profileIds, nowIds]);
+      if (ins.length || del.rowCount) {
+        await q.query(`UPDATE segments SET member_count = GREATEST(0, member_count + $2 - $3) WHERE id = $1`, [seg.id, ins.length, del.rowCount ?? 0]);
+      }
+      await enqueueEntries(q, seg, ins.map((r) => r.profile_id));
+      await q.query('RELEASE SAVEPOINT relay_segment_eval');
+      entered += ins.length; exited += del.rowCount ?? 0;
+    } catch (e) {
+      await q.query('ROLLBACK TO SAVEPOINT relay_segment_eval');
+      await q.query('RELEASE SAVEPOINT relay_segment_eval');
+      // The message comes from the compiler/Postgres about the definition, never profile data.
+      await q.query(`UPDATE segments SET eval_status = 'error', eval_error = $2 WHERE id = $1`,
+        [seg.id, `Incremental evaluation failed: ${String((e as Error).message).slice(0, 300)}`]);
+      failed.push(seg.id);
+    }
+  }
+  return { entered, exited, failed };
 }
 
 async function enqueueEntries(q: Queryable, seg: SegmentRow, profileIds: string[]) {

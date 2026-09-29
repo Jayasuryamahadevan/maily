@@ -74,7 +74,7 @@ describe('validateFlow', () => {
   it('rejects references to missing nodes, including Object.prototype names', () => {
     rejects(base({ a: { type: 'delay', duration: { amount: 1, unit: 'hours' }, next: 'ghost' } }), /points to missing node "ghost"/);
     rejects(base({ a: { type: 'wait_for_event', metric: 'X', timeout: { amount: 1, unit: 'days' }, onEvent: null, onTimeout: 'ghost' } }), /missing node/);
-    rejects(base({ a: { type: 'condition', condition: { all: [{ type: 'list', id: 'l', in: true }] }, yes: null, no: 'ghost' } }), /missing node/);
+    rejects(base({ a: { type: 'condition', condition: { all: [{ type: 'list', id: '00000000-0000-4000-8000-000000000001', in: true }] }, yes: null, no: 'ghost' } }), /missing node/);
     rejects(base({ a: { type: 'split', branches: [{ percent: 50, next: null }, { percent: 50, next: 'ghost' }] } }), /missing node/);
     rejects(base({ a: { type: 'send_email', templateId: 't', subject: 's', next: 'constructor' } }), /missing node "constructor"/);
     rejects(base({ a: { type: 'exit' } }, { entry: 'toString' }), /Entry node "toString"/);
@@ -88,7 +88,7 @@ describe('validateFlow', () => {
     rejects(base({ a: { type: 'update_profile', set: { x: 1 }, next: 'a' } }), /cycle/);
     rejects(base({
       start: { type: 'exit' },
-      x: { type: 'condition', condition: { all: [{ type: 'list', id: 'l', in: true }] }, yes: 'y', no: null },
+      x: { type: 'condition', condition: { all: [{ type: 'list', id: '00000000-0000-4000-8000-000000000001', in: true }] }, yes: 'y', no: null },
       y: { type: 'wait_for_event', metric: 'M', timeout: { amount: 1, unit: 'days' }, onEvent: null, onTimeout: 'x' },
     }), /cycle/);
     // A diamond (shared successor) is not a cycle.
@@ -126,6 +126,7 @@ describe('validateFlow', () => {
   it('checks email, update and unknown nodes', () => {
     rejects(base({ e: { type: 'send_email', templateId: '', subject: 's', next: null } }), /needs templateId and subject/);
     rejects(base({ e: { type: 'send_email', templateId: 't', subject: '  ', next: null } }), /needs templateId and subject/);
+    rejects(base({ e: { type: 'send_email', templateId: 't', subject: 's', topicId: '' as never, next: null } }), /bad topicId/);
     rejects(base({ u: { type: 'update_profile', set: {}, next: null } }), /sets nothing/);
     rejects(base({ c: { type: 'condition', condition: { all: [] }, yes: null, no: null } }), /Empty group/);
     rejects(base({ q: { type: 'teleport' } as never }), /Unknown node type at "q"/);

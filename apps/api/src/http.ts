@@ -71,6 +71,8 @@ export function installErrorHandler(app: FastifyInstance) {
     if (err.code === '23505') return reply.status(409).send({ error: { code: 'conflict', message: 'Already exists' } });
     if (err.code === '23503') return reply.status(422).send({ error: { code: 'invalid_request', message: 'Referenced resource does not exist' } });
     if (err.code === '22P02') return reply.status(422).send({ error: { code: 'invalid_request', message: 'Malformed identifier' } });
+    // Bad date/time text, e.g. a hand-edited pagination cursor.
+    if (err.code === '22007' || err.code === '22008') return reply.status(422).send({ error: { code: 'invalid_request', message: 'Malformed cursor or date' } });
     req.log.error({ err }, 'unhandled error');
     return reply.status(500).send({ error: { code: 'internal', message: 'Internal error', requestId: req.id } });
   });

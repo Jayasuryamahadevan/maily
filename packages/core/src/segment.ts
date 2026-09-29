@@ -62,6 +62,9 @@ export const isGroup = (n: SegmentNode): n is SegmentGroup =>
 
 // ---------- validation ----------
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const isUuid = (v: unknown): v is string => typeof v === 'string' && UUID.test(v);
+
 const MAX_DEPTH = 6;
 const MAX_CONDITIONS = 50;
 const PROP_KEY = /^[A-Za-z0-9_$][A-Za-z0-9_ .$-]{0,127}$/;
@@ -101,6 +104,8 @@ export function validateSegment(root: unknown): SegmentGroup {
       case 'list':
       case 'segment':
         if (typeof n.id !== 'string' || typeof n.in !== 'boolean') throw invalid(`Bad membership condition at ${path}`);
+        // Ids are uuids everywhere they are stored; anything else can never match and used to break SQL evaluation.
+        if (!isUuid(n.id)) throw invalid(`Membership condition ${n.type} id must be a uuid at ${path}`);
         return;
       default:
         throw invalid(`Unknown condition type at ${path}`);
@@ -194,46 +199,103 @@ export function evaluate(n: SegmentNode, p: EvalProfile, now = new Date()): bool
   }
 }
 
+/*
+ * Value grammar shared with the SQL compiler (@relay/db segment-sql.ts + relay_seg_number /
+ * relay_seg_time in migration 0019). Both evaluators implement exactly these rules:
+ *  - missing = undefined, null or ''. Objects/arrays are present (exists) but are not comparable:
+ *    every comparison treats them like a missing value (eq false, neq true, gt false, ...).
+ *  - text operators compare after trimming ASCII spaces and lowercasing.
+ *  - a JSON number compared with eq/neq/in/not_in against a numeric target compares numerically.
+ *  - numbers: optional sign, digits with optional fraction, optional exponent; parsed as IEEE
+ *    double. NaN, Infinity, hex, underscores and out-of-range values are not numbers.
+ *  - timestamps: ISO-8601 only — YYYY-MM-DD, optionally followed by T or space, HH:MM[:SS[.frac]]
+ *    and an optional Z / ±HH[[:]MM] offset (only after a time). No offset means UTC. Precision is
+ *    milliseconds (extra fraction digits are truncated). Anything else ("now", "yesterday",
+ *    US formats, epoch numbers) is not a timestamp.
+ *  - gt/gte/lt/lte: a numeric target compares numerically, any other target as a timestamp;
+ *    an unparseable side is simply no match (so NOT over it matches).
+ */
+const NUMBER = /^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/;
+export const SEGMENT_TIME_PATTERN =
+  '^([1-9][0-9]{3})-([0-9]{2})-([0-9]{2})(?:[T ]([01][0-9]|2[0-3]):([0-5][0-9])(?::([0-5][0-9])(?:\\.([0-9]+))?)?(Z|[+-][01][0-9](?::?[0-5][0-9])?)?)?$';
+const TIME = new RegExp(SEGMENT_TIME_PATTERN);
+
+/** Trims ASCII spaces only (what Postgres trim()/btrim() do), not all Unicode whitespace. */
+const trimSpaces = (s: string) => s.replace(/^ +| +$/g, '');
+/** Text equality form: trim + lowercase, like the SQL compiler (so 5 == "5" and true == "true"). */
+export const normText = (v: unknown) => trimSpaces(String(v)).toLowerCase();
+
+/** A finite number per the shared grammar, else NaN. */
+export function segmentNumber(v: unknown): number {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : NaN;
+  if (typeof v !== 'string') return NaN;
+  const s = trimSpaces(v);
+  if (!NUMBER.test(s)) return NaN;
+  const n = Number(s);
+  if (!Number.isFinite(n)) return NaN;
+  // Postgres float8 input rejects underflow (1e-400) instead of rounding to 0; so do we.
+  if (n === 0 && /[1-9]/.test(s.split(/[eE]/)[0]!)) return NaN;
+  return n;
+}
+
+/** Epoch milliseconds per the shared ISO-8601 grammar, else NaN. */
+export function segmentTime(v: unknown): number {
+  if (v instanceof Date) return v.getTime();
+  if (typeof v !== 'string') return NaN;
+  const m = TIME.exec(trimSpaces(v));
+  if (!m) return NaN;
+  const [y, mo, d, h, mi, sec] = [1, 2, 3, 4, 5, 6].map((i) => Number(m[i] ?? 0)) as [number, number, number, number, number, number];
+  const ms = m[7] ? Number(m[7].padEnd(3, '0').slice(0, 3)) : 0;
+  const day = new Date(Date.UTC(y, mo - 1, d));
+  if (day.getUTCFullYear() !== y || day.getUTCMonth() !== mo - 1 || day.getUTCDate() !== d) return NaN;
+  let offsetMin = 0;
+  const off = m[8];
+  if (off && off !== 'Z') {
+    const digits = off.slice(1).replace(':', '');
+    offsetMin = (off[0] === '-' ? -1 : 1) * (Number(digits.slice(0, 2)) * 60 + Number(digits.slice(2) || 0));
+  }
+  return Date.UTC(y, mo - 1, d, h, mi, sec, ms) - offsetMin * 60_000;
+}
+
+const isScalar = (v: unknown) =>
+  typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' || v instanceof Date;
+
+/** eq semantics: JSON numbers vs numeric targets numerically, everything else as normalized text. */
+function same(v: unknown, target: unknown): boolean {
+  if (typeof v === 'number') {
+    const t = segmentNumber(target);
+    if (!Number.isNaN(t)) return v === t;
+  }
+  return normText(v) === normText(target);
+}
+
 export function matchValue(v: unknown, op: FieldOp, target: unknown, now: Date): boolean {
   const present = v !== undefined && v !== null && v !== '';
+  const comparable = present && isScalar(v);
+  const text = () => String(v).toLowerCase();
   switch (op) {
     case 'exists': return present;
     case 'not_exists': return !present;
-    case 'eq': return present && norm(v) === norm(target);
-    case 'neq': return !present || norm(v) !== norm(target);
-    case 'contains': return present && String(v).toLowerCase().includes(String(target).toLowerCase());
-    case 'not_contains': return !present || !String(v).toLowerCase().includes(String(target).toLowerCase());
-    case 'starts_with': return present && String(v).toLowerCase().startsWith(String(target).toLowerCase());
-    case 'in': return present && (target as unknown[]).map(norm).includes(norm(v));
-    case 'not_in': return !present || !(target as unknown[]).map(norm).includes(norm(v));
+    case 'eq': return comparable && same(v, target);
+    case 'neq': return !(comparable && same(v, target));
+    case 'contains': return comparable && text().includes(String(target).toLowerCase());
+    case 'not_contains': return !(comparable && text().includes(String(target).toLowerCase()));
+    case 'starts_with': return comparable && text().startsWith(String(target).toLowerCase());
+    case 'in': return comparable && (target as unknown[]).some((t) => same(v, t));
+    case 'not_in': return !(comparable && (target as unknown[]).some((t) => same(v, t)));
     case 'gt': case 'gte': case 'lt': case 'lte': {
-      if (!present) return false;
-      // Same rule as the SQL compiler: a numeric target compares numerically, anything else as a timestamp.
-      const numeric = isNumeric(target);
-      const a = numeric ? toNumber(v) : toTime(v), b = numeric ? toNumber(target) : toTime(target);
+      if (!comparable) return false;
+      const numeric = !Number.isNaN(segmentNumber(target));
+      const a = numeric ? segmentNumber(v) : segmentTime(v), b = numeric ? segmentNumber(target) : segmentTime(target);
       if (Number.isNaN(a) || Number.isNaN(b)) return false;
       return op === 'gt' ? a > b : op === 'gte' ? a >= b : op === 'lt' ? a < b : a <= b;
     }
     case 'within_last_days': case 'more_than_days_ago': {
-      if (!present) return false;
-      const t = toTime(v);
+      if (!comparable) return false;
+      const t = segmentTime(v);
       if (Number.isNaN(t)) return false;
       const cutoff = now.getTime() - (target as number) * 86_400_000;
       return op === 'within_last_days' ? t >= cutoff : t < cutoff;
     }
   }
-}
-
-/** Text equality after trim + lowercase, like the SQL compiler (so 5 == "5" and true == "true"). */
-const norm = (v: unknown) => String(v).trim().toLowerCase();
-const isNumeric = (v: unknown) =>
-  typeof v === 'number' || (typeof v === 'string' && v.trim() !== '' && !Number.isNaN(Number(v)));
-function toNumber(v: unknown): number {
-  return isNumeric(v) ? Number(v) : NaN;
-}
-/** ISO-8601 strings and Dates compare by epoch; anything else is not a timestamp. */
-function toTime(v: unknown): number {
-  if (v instanceof Date) return v.getTime();
-  if (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}/.test(v.trim())) return new Date(v.trim()).getTime();
-  return NaN;
 }

@@ -62,7 +62,7 @@ describe('tool registration by scope', () => {
     const { client } = await connect(SCOPES);
     const names = (await client.listTools()).tools.map((t) => t.name);
     expect(names).toHaveLength(Object.keys(TOOL_SCOPES).length);
-    for (const n of names) expect(n).not.toMatch(/activate|approve|erase|delete|unsubscribe|resume|suppress/);
+    for (const n of names) expect(n).not.toMatch(/activate|approve|cancel|erase|delete|unsubscribe|resume|suppress/);
   });
 
   it('annotates tools', async () => {

@@ -187,7 +187,9 @@ async function keyFor(url: string, fetchCert: CertFetcher): Promise<KeyObject> {
   const hit = m.get(url);
   if (hit) return hit;
   // createPublicKey accepts either an X.509 certificate PEM or a public key PEM.
-  const key = createPublicKey(await fetchCert(url));
+  let pem: string;
+  try { pem = await fetchCert(url); } catch (e) { throw new SnsCertUnavailableError(`Could not fetch SNS signing certificate: ${(e as Error).message}`); }
+  const key = createPublicKey(pem);
   if (m.size >= CACHE_MAX) m.delete(m.keys().next().value!);
   m.set(url, key);
   return key;
@@ -207,9 +209,36 @@ export async function verifySnsSignature(msg: SnsMessage, fetchCert: CertFetcher
   try {
     const key = await keyFor(url, fetchCert);
     return createVerify(algo).update(toSign, 'utf8').verify(key, sig, 'base64');
-  } catch {
+  } catch (e) {
+    // A failed download is not a verdict on the message: the caller answers 5xx so SNS redelivers.
+    if (e instanceof SnsCertUnavailableError) throw e;
     return false;
   }
+}
+
+/**
+ * SNS retries an HTTP delivery for at most one hour (the maximum a delivery policy allows), so a
+ * genuine message is never older than that when it reaches us. Two hours leaves margin for clock
+ * skew and queueing; anything older is a replay of a captured, validly signed message.
+ */
+export const SNS_MAX_MESSAGE_AGE_MS = 2 * 60 * 60_000;
+/** Tolerated clock skew for a Timestamp in the future. */
+export const SNS_MAX_FUTURE_SKEW_MS = 5 * 60_000;
+
+/**
+ * Freshness check on the signed `Timestamp` (it is part of the string-to-sign, so call this only
+ * after verifySnsSignature). Returns why the message is unacceptable, or null.
+ */
+export function snsTimestampProblem(msg: SnsMessage, now: number = Date.now()): 'missing' | 'stale' | 'future' | null {
+  const t = typeof msg.Timestamp === 'string' ? Date.parse(msg.Timestamp) : NaN;
+  if (Number.isNaN(t)) return 'missing';
+  if (t < now - SNS_MAX_MESSAGE_AGE_MS) return 'stale';
+  if (t > now + SNS_MAX_FUTURE_SKEW_MS) return 'future';
+  return null;
+}
+
+export class SnsCertUnavailableError extends Error {
+  override name = 'SnsCertUnavailableError';
 }
 
 // ---------- ARF (RFC 5965) ----------

@@ -89,3 +89,58 @@ export function useDebounced<T>(value: T, ms = 400): T {
 
 export const isNotFound = (e: unknown) => e instanceof ApiError && e.status === 404;
 export const isForbidden = (e: unknown) => e instanceof ApiError && e.status === 403;
+
+export interface PagedState<T> {
+  items: T[] | undefined;
+  error: string | null;
+  loading: boolean;
+  hasMore: boolean;
+  loadMore: () => void;
+  reload: () => void;
+  /** Extra top-level fields of the first page (e.g. `summary`). */
+  first: Record<string, unknown> | undefined;
+}
+
+/** Cursor-paged list (`{ data, nextCursor }`) with "Load more". Resets when path/query change. */
+export function usePaged<T>(path: string | null, query?: Query): PagedState<T> {
+  const [pages, setPages] = useState<{ data: T[]; nextCursor: string | null }[] | undefined>(undefined);
+  const [first, setFirst] = useState<Record<string, unknown> | undefined>(undefined);
+  const [errorObj, setErrorObj] = useState<unknown>(null);
+  const [loading, setLoading] = useState(path !== null);
+  const [tick, setTick] = useState(0);
+  const qKey = JSON.stringify(query ?? {});
+  const ctrlRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    if (path === null) { setLoading(false); return; }
+    const ctrl = new AbortController();
+    ctrlRef.current?.abort();
+    ctrlRef.current = ctrl;
+    setLoading(true);
+    setErrorObj(null);
+    api.get<{ data: T[]; nextCursor: string | null } & Record<string, unknown>>(path, { query: JSON.parse(qKey) as Query, signal: ctrl.signal })
+      .then((d) => { setPages([{ data: d.data, nextCursor: d.nextCursor }]); setFirst(d); setLoading(false); })
+      .catch((e) => { if ((e as Error).name === 'AbortError') return; setErrorObj(e); setLoading(false); });
+    return () => ctrl.abort();
+  }, [path, qKey, tick]);
+
+  const cursor = pages?.[pages.length - 1]?.nextCursor ?? null;
+  const loadMore = useCallback(() => {
+    if (!path || !cursor) return;
+    const ctrl = new AbortController();
+    ctrlRef.current = ctrl;
+    setLoading(true);
+    setErrorObj(null);
+    api.get<{ data: T[]; nextCursor: string | null }>(path, { query: { ...(JSON.parse(qKey) as Query), cursor }, signal: ctrl.signal })
+      .then((d) => { setPages((p) => [...(p ?? []), { data: d.data, nextCursor: d.nextCursor }]); setLoading(false); })
+      .catch((e) => { if ((e as Error).name === 'AbortError') return; setErrorObj(e); setLoading(false); });
+  }, [path, qKey, cursor]);
+
+  return {
+    items: pages?.flatMap((p) => p.data),
+    error: errorObj ? errorMessage(errorObj) : null,
+    loading, hasMore: cursor !== null, loadMore,
+    reload: useCallback(() => setTick((t) => t + 1), []),
+    first,
+  };
+}

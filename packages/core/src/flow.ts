@@ -26,6 +26,8 @@ export type FlowNode =
       templateId: string;
       subject: string;
       preheader?: string;
+      /** Recipient-controlled marketing topic. Omit to use the brand's default marketing topic. */
+      topicId?: string;
       /** Skip if the profile got any marketing email within this many hours. 0 disables. */
       smartSendingHours?: number;
       next: string | null;
@@ -94,6 +96,7 @@ export function validateFlow(def: unknown): FlowDefinition {
       }
       case 'send_email':
         if (!n.templateId || !n.subject?.trim()) throw invalid(`Email "${id}" needs templateId and subject`);
+        if (n.topicId !== undefined && (typeof n.topicId !== 'string' || !n.topicId.trim())) throw invalid(`Email "${id}" has a bad topicId`);
         ref(id, n.next); break;
       case 'update_profile':
         if (!n.set || Object.keys(n.set).length === 0) throw invalid(`Update "${id}" sets nothing`);

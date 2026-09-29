@@ -9,3 +9,7 @@ export * from './segments.js';
 export * from './audit.js';
 export * from './engagement.js';
 export * from './limits.js';
+export * from './flows.js';
+export * from './breaker.js';
+export * from './subscription-topics.js';
+export * from './analytics.js';

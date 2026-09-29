@@ -9,6 +9,7 @@ const SECTIONS = [
   { path: '/api-keys', label: 'API keys' },
   { path: '/members', label: 'Members' },
   { path: '/security', label: 'Security' },
+  { path: '/subscriptions', label: 'Subscriptions' },
   { path: '/audit', label: 'Audit log' },
   { path: '/exports', label: 'Data export' },
   { path: '/billing', label: 'Billing' },

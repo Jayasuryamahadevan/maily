@@ -63,7 +63,7 @@ export default function AuditPage() {
                         <td>
                           <div className="row" style={{ gap: 6 }}>
                             <span className="break">{a.label}</span>
-                            {a.agent ? <Badge tone="accent" icon="✦">AI agent</Badge> : a.type === 'api_key' ? <Badge tone="outline">API key</Badge> : a.type === 'system' ? <Badge>System</Badge> : null}
+                            {a.agent ? <Badge tone="accent" icon="✦">AI agent</Badge> : a.type === 'api_key' ? <Badge tone="outline">API key</Badge> : a.type === 'system' ? <Badge>System</Badge> : a.type === 'staff' ? <Badge tone="warn">Staff access</Badge> : null}
                           </div>
                           {r.ip && <div className="subtle">{r.ip}</div>}
                         </td>

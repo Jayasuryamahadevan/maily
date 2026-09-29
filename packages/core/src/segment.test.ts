@@ -1,12 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
-  dependencies, evaluate, isTimeRelative, matchValue, validateSegment,
+  dependencies, evaluate, isTimeRelative, isUuid, matchValue, segmentNumber, segmentTime, validateSegment,
   type EvalProfile, type SegmentGroup, type SegmentNode,
 } from './segment.js';
 import { RelayError } from './errors.js';
 import { SEGMENT_CASES, toEvalProfile } from './fixtures/segment-cases.js';
 
 const NOW = new Date('2026-09-25T12:00:00Z');
+const L1 = '11111111-1111-4111-8111-111111111111';
+const S1 = '22222222-2222-4222-8222-222222222222';
 const DAY = 86_400_000;
 const ago = (days: number) => new Date(NOW.getTime() - days * DAY);
 
@@ -30,7 +32,7 @@ describe('validateSegment', () => {
       all: [
         { type: 'profile', field: 'email', op: 'contains', value: '@' },
         { type: 'profile', field: 'properties.lifetime_value', op: 'gt', value: 10 },
-        { any: [{ type: 'list', id: 'l1', in: true }, { not: { type: 'segment', id: 's1', in: true } }] },
+        { any: [{ type: 'list', id: L1, in: true }, { not: { type: 'segment', id: S1.toUpperCase(), in: true } }] },
         { type: 'event', metric: 'Placed Order', op: 'at_least', count: 2, withinDays: 30, where: [{ key: 'value', op: 'gte', value: 5 }] },
         { type: 'event', metric: 'Opened Email', op: 'none' },
         { type: 'profile', field: 'first_name', op: 'exists' },
@@ -49,7 +51,7 @@ describe('validateSegment', () => {
     };
     expect(() => validateSegment(nest(6))).not.toThrow();
     rejects(nest(7), /deeper than 6/);
-    rejects({ not: { not: { not: { not: { not: { not: { not: { type: 'list', id: 'x', in: true } } } } } } } }, /deeper/);
+    rejects({ not: { not: { not: { not: { not: { not: { not: { type: 'list', id: L1, in: true } } } } } } } }, /deeper/);
   });
 
   it('rejects more than 50 conditions', () => {
@@ -99,7 +101,16 @@ describe('validateSegment', () => {
     rejects({ all: [{ type: 'event', metric: 'X', op: 'none', where: [{ key: 'a;b', op: 'exists' }] }] }, /Bad property key/);
     rejects({ all: [{ type: 'event', metric: 'X', op: 'none', where: [{ key: 'a', op: 'in', value: 1 }] }] }, /needs an array/);
     rejects({ all: [{ type: 'list', id: 1, in: true }] }, /Bad membership/);
-    rejects({ all: [{ type: 'segment', id: 's', in: 'yes' }] }, /Bad membership/);
+    rejects({ all: [{ type: 'segment', id: S1, in: 'yes' }] }, /Bad membership/);
+  });
+
+  it('requires uuid list and segment ids (a bad id used to abort SQL evaluation of every segment)', () => {
+    rejects({ all: [{ type: 'list', id: 'l1', in: true }] }, /must be a uuid/);
+    rejects({ all: [{ type: 'segment', id: `${S1}x`, in: false }] }, /must be a uuid/);
+    rejects({ all: [{ type: 'list', id: "x'::uuid OR TRUE", in: true }] }, /must be a uuid/);
+    rejects({ all: [{ type: 'segment', id: '', in: true }] }, /must be a uuid/);
+    expect(isUuid(L1)).toBe(true);
+    expect(isUuid(S1.toUpperCase())).toBe(true);
   });
 });
 
@@ -214,6 +225,46 @@ describe('matchValue', () => {
     expect(m(ago(0.4).toISOString(), 'within_last_days', 0.5)).toBe(true);
     expect(m('not a date', 'within_last_days', 3)).toBe(false);
     expect(m(NOW.getTime(), 'within_last_days', 3)).toBe(false); // epoch numbers are not timestamps
+  });
+});
+
+describe('value grammar (shared with the SQL helpers in migration 0019)', () => {
+  it('parses only the documented number grammar', () => {
+    for (const [v, n] of [['5', 5], [' -1.5 ', -1.5], ['+2', 2], ['.5', 0.5], ['5.', 5], ['1e3', 1000], ['1E-2', 0.01], [7, 7]] as const) {
+      expect(segmentNumber(v)).toBe(n);
+    }
+    for (const v of ['NaN', 'Infinity', '-Infinity', '0x10', '1_000', '0b1', '', ' ', '1e400', '1e-400', '\t5', '5 5', true, null, {}, NaN, Infinity]) {
+      expect(segmentNumber(v)).toBeNaN();
+    }
+    expect(segmentNumber('0e5')).toBe(0);
+  });
+
+  it('parses only ISO-8601 timestamps, offset-less as UTC, at millisecond precision', () => {
+    const t = (s: string) => new Date(s).getTime();
+    expect(segmentTime('2026-01-15')).toBe(t('2026-01-15T00:00:00Z'));
+    expect(segmentTime('2026-01-15T10:00')).toBe(t('2026-01-15T10:00:00Z'));
+    expect(segmentTime('2026-01-15 10:00:00')).toBe(t('2026-01-15T10:00:00Z'));
+    expect(segmentTime('2026-01-15T10:00:00+05:30')).toBe(t('2026-01-15T04:30:00Z'));
+    expect(segmentTime('2026-01-15T10:00:00-0200')).toBe(t('2026-01-15T12:00:00Z'));
+    expect(segmentTime('2026-01-15T10:00:00+01')).toBe(t('2026-01-15T09:00:00Z'));
+    expect(segmentTime('2026-01-15T10:00:00.1239Z')).toBe(t('2026-01-15T10:00:00.123Z'));
+    expect(segmentTime('2024-02-29')).toBe(t('2024-02-29T00:00:00Z'));
+    expect(segmentTime(new Date(5))).toBe(5);
+    for (const v of ['yesterday', 'now', 'epoch', 'today', '01/15/2026', 'Jan 15 2026', '2026-02-30', '2025-02-29', '2026-13-01',
+      '2026-01-15Z', '2026-01-15T24:00', '2026-01-15T10:60', '0999-01-01', '2026-1-5', '20260115', '2026-01-15t10:00', 1700000000000]) {
+      expect(segmentTime(v)).toBeNaN();
+    }
+  });
+
+  it('never compares objects or arrays', () => {
+    const m = (v: unknown, op: string, t?: unknown) => matchValue(v, op as never, t, NOW);
+    expect(m({ a: 1 }, 'exists')).toBe(true);
+    expect(m([1], 'eq', '1')).toBe(false);
+    expect(m({ a: 1 }, 'neq', 'x')).toBe(true);
+    expect(m({ a: 1 }, 'contains', 'a')).toBe(false);
+    expect(m({ a: 1 }, 'not_contains', 'a')).toBe(true);
+    expect(m([5], 'gt', 1)).toBe(false);
+    expect(m([1], 'not_in', ['1'])).toBe(true);
   });
 });
 

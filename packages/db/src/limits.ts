@@ -44,28 +44,35 @@ const brandScope = (brandId: string) => `brand:${brandId}`;
 
 /** Atomically reserve both the brand and platform slots immediately before provider hand-off. */
 export async function reserveDailyCapacity(db: Db, limits: DailyCapacityLimits): Promise<CapacityReservation> {
-  return db.tx(async (tx) => {
-    const scopes = [platformScope, brandScope(limits.brandId)].sort();
-    for (const scope of scopes) {
-      await tx.query(`INSERT INTO daily_send_capacity (scope, day) VALUES ($1,$2) ON CONFLICT DO NOTHING`, [scope, limits.day]);
-    }
-    const rows = await tx.query<{ scope: string; reserved: number }>(
-      `SELECT scope, reserved FROM daily_send_capacity WHERE day = $1 AND scope = ANY($2::text[]) ORDER BY scope FOR UPDATE`,
-      [limits.day, scopes],
-    );
-    const used = new Map(rows.rows.map((r) => [r.scope, r.reserved]));
-    const platformUsed = used.get(platformScope) ?? 0;
-    const brandUsed = used.get(brandScope(limits.brandId)) ?? 0;
-    if (platformUsed >= limits.platformLimit) return { ok: false, limits, exhausted: 'platform' };
-    if (brandUsed >= limits.brandLimit) return { ok: false, limits, exhausted: 'brand' };
-    await tx.query(`UPDATE daily_send_capacity SET reserved = reserved + 1, updated_at = now() WHERE day = $1 AND scope = ANY($2::text[])`, [limits.day, scopes]);
-    return {
-      ok: true,
-      limits,
-      remainingBrand: limits.brandLimit - brandUsed - 1,
-      remainingPlatform: limits.platformLimit - platformUsed - 1,
-    };
-  });
+  return db.tx((tx) => reserveDailyCapacityIn(tx, limits));
+}
+
+/**
+ * The same reservation inside a caller-owned transaction, so it can commit or roll back together
+ * with another write (the send pipeline's claim of a message into 'sending'). `tx` MUST be inside
+ * a transaction: the capacity rows are locked FOR UPDATE until it ends.
+ */
+export async function reserveDailyCapacityIn(tx: Queryable, limits: DailyCapacityLimits): Promise<CapacityReservation> {
+  const scopes = [platformScope, brandScope(limits.brandId)].sort();
+  for (const scope of scopes) {
+    await tx.query(`INSERT INTO daily_send_capacity (scope, day) VALUES ($1,$2) ON CONFLICT DO NOTHING`, [scope, limits.day]);
+  }
+  const rows = await tx.query<{ scope: string; reserved: number }>(
+    `SELECT scope, reserved FROM daily_send_capacity WHERE day = $1 AND scope = ANY($2::text[]) ORDER BY scope FOR UPDATE`,
+    [limits.day, scopes],
+  );
+  const used = new Map(rows.rows.map((r) => [r.scope, r.reserved]));
+  const platformUsed = used.get(platformScope) ?? 0;
+  const brandUsed = used.get(brandScope(limits.brandId)) ?? 0;
+  if (platformUsed >= limits.platformLimit) return { ok: false, limits, exhausted: 'platform' };
+  if (brandUsed >= limits.brandLimit) return { ok: false, limits, exhausted: 'brand' };
+  await tx.query(`UPDATE daily_send_capacity SET reserved = reserved + 1, updated_at = now() WHERE day = $1 AND scope = ANY($2::text[])`, [limits.day, scopes]);
+  return {
+    ok: true,
+    limits,
+    remainingBrand: limits.brandLimit - brandUsed - 1,
+    remainingPlatform: limits.platformLimit - platformUsed - 1,
+  };
 }
 
 /** Release only a definitely-unaccepted hand-off (provider rejects before accepting the message). */

@@ -10,7 +10,7 @@ export async function attributeOrder(ctx: Ctx, brandId: string, orderExternalId:
   const model: AttributionModel = brand?.settings?.attribution ?? DEFAULT_ATTRIBUTION;
   const touches = await many(ctx.db.pool,
     `SELECT me.message_id, me.type, me.at, me.machine FROM message_events me JOIN messages m ON m.id = me.message_id
-     WHERE m.brand_id = $1 AND m.profile_id = $2 AND me.type IN ('click','open') AND me.at <= $3 AND me.at >= $3 - make_interval(hours => $4)`,
+     WHERE m.brand_id = $1 AND m.profile_id = $2 AND m.idempotency_key NOT LIKE 'test:%' AND me.type IN ('click','open') AND me.at <= $3 AND me.at >= $3 - make_interval(hours => $4)`,
     [brandId, o.profile_id, o.placed_at, model.windowHours]);
   const r = attribute(new Date(o.placed_at), touches.map<Touch>((t) => ({ messageId: t.message_id, kind: t.type, at: new Date(t.at), machine: t.machine })), model);
   if (!r.messageId) {

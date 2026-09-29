@@ -37,8 +37,9 @@ async function streamQuery(ctx: Ctx, sql: string, params: unknown[], onRow: (r: 
   }
 }
 
-export async function runExport(ctx: Ctx, exportId: string) {
-  const ex = await one(ctx.db.pool, `SELECT * FROM exports WHERE id = $1`, [exportId]);
+/** `brandId` comes from the job row; the export must belong to it. */
+export async function runExport(ctx: Ctx, brandId: string, exportId: string) {
+  const ex = await one(ctx.db.pool, `SELECT * FROM exports WHERE id = $1 AND brand_id = $2`, [exportId, brandId]);
   if (!ex || ex.status === 'done') return;
   const dir = join(ctx.cfg.exportDir, ex.brand_id);
   await mkdir(dir, { recursive: true });
@@ -78,10 +79,10 @@ export async function runExport(ctx: Ctx, exportId: string) {
     }
     out.end();
     await once(out, 'finish');
-    await ctx.db.query(`UPDATE exports SET status = 'done', file_path = $2, row_count = $3, completed_at = now() WHERE id = $1`, [exportId, path, rows]);
+    await ctx.db.query(`UPDATE exports SET status = 'done', file_path = $2, row_count = $3, completed_at = now() WHERE id = $1 AND brand_id = $4`, [exportId, path, rows, brandId]);
   } catch (e) {
     out.destroy();
-    await ctx.db.query(`UPDATE exports SET status = 'error', error = $2 WHERE id = $1`, [exportId, (e as Error).message]);
+    await ctx.db.query(`UPDATE exports SET status = 'error', error = $2 WHERE id = $1 AND brand_id = $3`, [exportId, (e as Error).message, brandId]);
     throw e;
   }
 }

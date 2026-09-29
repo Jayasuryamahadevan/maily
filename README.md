@@ -77,9 +77,20 @@ pnpm install --frozen-lockfile
 
 set -a; source .env; set +a
 pnpm db:migrate
+pnpm db:seed
 ```
 
-This starts PostgreSQL on `127.0.0.1:5433` and Mailpit on `http://localhost:8025`.
+This starts PostgreSQL on `127.0.0.1:5433` and Mailpit on `http://localhost:8025`. The seed creates
+a demo agency with an approved brand ("Northwind Outfitters"), ten subscribed profiles, a compliant
+template, a segment and a sending domain. It is safe to re-run and refuses to run in production.
+
+To populate the Reports dashboard with representative sends, human engagement, bot/machine activity,
+campaign and flow performance, send decisions, orders, and attribution, run `pnpm demo:analytics`
+after the base seed. This is a local-development-only, idempotent fixture in a separate **Northwind
+Analytics Demo** brand, so it never mixes with existing local work.
+
+`.env.example` sets `RELAY_DEV_SKIP_DNS=true` so the seeded `.test` domain can send to Mailpit.
+It is ignored whenever `MAIL_PROVIDER=ses` and must never be set in production.
 
 ### 3. Run Relay
 
@@ -112,9 +123,32 @@ Open these local endpoints:
 
 ### Sign in locally
 
-Relay is passwordless. On `http://localhost:3000/login`, enter any valid test email such as
-`demo@relay.test`, then open Mailpit and follow the one-time sign-in link. The first verified
-magic link creates the local user.
+Relay is passwordless. On `http://localhost:3000/login`, enter `demo@relay.test` (the seeded owner),
+then open Mailpit and follow the one-time sign-in link. Any other address creates a new user with
+no organizations, and the app walks you through creating one.
+
+### Verify the whole pipeline
+
+With the API and worker running:
+
+```sh
+pnpm smoke
+```
+
+The smoke test signs in with a magic link, creates and preflights a campaign, sends it through the
+worker, checks the DKIM-signed message in Mailpit, follows a tracked click, and performs an RFC 8058
+one-click unsubscribe. Each run uses a fresh subscriber, so it can be repeated.
+
+### Or run everything in containers
+
+```sh
+docker compose --profile stack up -d --build
+```
+
+This builds the images from the repository `Dockerfile`, runs migrations, and starts the API
+(`:4000`), worker and web app (`:3000`) against the same Postgres and Mailpit. Run `pnpm db:seed` from
+the host afterwards for demo data. `docker compose up -d` without the profile still starts only the
+dependencies.
 
 ### Optional: run MCP over HTTP
 
@@ -134,14 +168,16 @@ sessions. See the [MCP guide](apps/mcp/README.md) for client configuration and t
 | Command | Purpose |
 | --- | --- |
 | `pnpm typecheck` | Type-check every workspace package. |
+| `pnpm lint` | ESLint (TypeScript and React Hooks rules). |
 | `pnpm test` | Run the unit suite. |
 | `pnpm test:integration` | Run the live PostgreSQL integration suite; start Docker first. |
 | `pnpm build` | Produce and validate the optimized web production build. |
 | `pnpm db:migrate` | Apply pending migrations using `DATABASE_URL_OWNER`. |
-| `pnpm db:seed` | Seed local development data, when a seed is configured. |
+| `pnpm db:seed` | Seed local development data (idempotent; refuses `NODE_ENV=production`). |
+| `pnpm smoke` | End-to-end check against a running local stack and Mailpit. |
 
-The GitHub Actions workflow runs type checking, unit tests, the production build, migrations, and
-integration tests on pull requests and on `main`.
+The GitHub Actions workflow runs type checking, lint, unit tests, the production build, migrations,
+the seed, integration tests, and a build of every service image on pull requests and on `main`.
 
 ## Key safety controls
 
@@ -182,7 +218,8 @@ Local Docker Compose is for development only. A production release requires:
 2. TLS for web, API, tracking, and MCP; set `TRUST_PROXY=true` behind a trusted TLS proxy.
 3. A secret manager for database URLs and Relay cryptographic keys. Never commit `.env` files.
 4. `MAIL_PROVIDER=ses`, AWS credentials/region, verified sending domains, DKIM, SES feedback
-   handling, and conservative explicit quota values.
+   subscribed to `/webhooks/ses` with `SES_SNS_TOPIC_ARNS` set, and conservative explicit quota values.
+   Build deployable images with `docker build --target api|worker|web|mcp|migrate .`.
 5. Separate API and worker deployments, readiness/liveness monitoring, log aggregation, queue-age
    and dead-letter alerts, and a pre-traffic seed send / unsubscribe / CSV-import verification.
 
@@ -205,6 +242,8 @@ packages/
   sdk/          typed Relay API client used by MCP and integrations
   shopify/      OAuth, GraphQL, webhook validation, backfills, mappers
 docs/           API contract, architecture, production operations
+scripts/        end-to-end smoke test
+Dockerfile      one multi-target image definition (api, worker, web, mcp, migrate)
 ```
 
 ## Further documentation

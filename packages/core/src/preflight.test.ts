@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { decide, localHour, type PreflightInput } from './preflight.js';
+import { decide, localHour, smartSendingViolation, type PreflightInput } from './preflight.js';
 
 const NOON_UTC = new Date('2026-09-25T12:00:00Z');
 
@@ -40,6 +40,8 @@ describe('decide: skip reasons', () => {
     ['suppressed', { suppression: 'hard_bounce' }],
     ['not_subscribed', { profile: { email: 'j@x.io', consent: 'unsubscribed' } }],
     ['not_subscribed', { profile: { email: 'j@x.io', consent: 'never_subscribed' } }],
+    ['topic_unavailable', { topic: { name: 'Seasonal offers', subscribed: false, available: false } }],
+    ['topic_unsubscribed', { topic: { name: 'Seasonal offers', subscribed: false, available: true } }],
     ['brand_not_approved', { brand: { status: 'active', reviewApproved: false } }],
     ['brand_paused', { brand: { status: 'paused', reviewApproved: true } }],
     ['brand_paused', { brand: { status: 'under_review', reviewApproved: true } }],
@@ -217,5 +219,16 @@ describe('localHour', () => {
     expect(localHour(new Date('2026-09-25T00:30:00Z'), 'UTC')).toBe(0);
     expect(localHour(new Date('2026-09-25T00:30:00Z'), 'Asia/Kolkata')).toBe(6);
     expect(localHour(new Date('2026-09-25T23:30:00Z'), undefined)).toBe(23);
+  });
+});
+
+describe('smartSendingViolation', () => {
+  it('is the same rule decide() applies, reusable for the hand-off re-check', () => {
+    expect(smartSendingViolation('marketing', 16, 0)).toMatch(/0\.0h ago \(< 16h\)/);
+    expect(smartSendingViolation('marketing', 16, 15.9)).not.toBeNull();
+    expect(smartSendingViolation('marketing', 16, 16)).toBeNull();
+    expect(smartSendingViolation('marketing', 16, null)).toBeNull();
+    expect(smartSendingViolation('marketing', 0, 0)).toBeNull();
+    expect(smartSendingViolation('transactional', 16, 0)).toBeNull();
   });
 });

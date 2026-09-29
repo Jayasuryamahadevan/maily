@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { randomToken, sha256, seal, unseal, RelayError, invalid } from '@relay/core';
-import { one, many, enqueue, audit } from '@relay/db';
+import { one, many, enqueue, audit, consumeRateLimit } from '@relay/db';
 import { generateSecret, generateURI, verify } from 'otplib';
 import {
   generateRegistrationOptions, verifyRegistrationResponse, generateAuthenticationOptions, verifyAuthenticationResponse,
@@ -11,6 +11,10 @@ import { requirePrincipal, requireUser, SESSION_COOKIE } from '../auth.js';
 import type { AppCtx } from '../context.js';
 
 const SESSION_DAYS = 14;
+/** Magic links minted per email address (in addition to the per-IP route limit). */
+export const LOGIN_LINKS_PER_15_MIN = 5;
+export const LOGIN_LINKS_PER_DAY = 20;
+const totpCode = z.string().regex(/^\d{6}$/);
 
 export default async function authRoutes(app: FastifyInstance, ctx: AppCtx) {
   const { sys, cfg } = ctx;
@@ -40,6 +44,20 @@ export default async function authRoutes(app: FastifyInstance, ctx: AppCtx) {
     config: { rateLimit: { max: 10, timeWindow: '15 minutes' } },
   }, async (req, reply) => {
     const email = req.parsed.body.email.toLowerCase();
+    // Per-address throttle on top of the per-IP route limit: rotating IPs must not turn this into a
+    // mail bomb against one inbox. Durable (Postgres buckets, shared by every API replica) and keyed
+    // by a hash so the bucket table holds no addresses. Over the limit the response is identical —
+    // no link is minted or mailed, and nothing reveals whether the account exists.
+    const subject = `login-email:${sha256(email)}`;
+    const [burst, daily] = [
+      await consumeRateLimit(sys.pool, `${subject}:15m`, LOGIN_LINKS_PER_15_MIN, 15 * 60),
+      await consumeRateLimit(sys.pool, `${subject}:1d`, LOGIN_LINKS_PER_DAY, 86_400),
+    ];
+    if (!burst.allowed || !daily.allowed) {
+      req.log.warn({ throttled: true }, 'magic-link request throttled for this address');
+      reply.status(202);
+      return { sent: true };
+    }
     const token = randomToken(32);
     await sys.query(`INSERT INTO login_tokens (id, email, expires_at) VALUES ($1,$2, now() + interval '15 minutes')`, [sha256(token), email]);
     const link = `${cfg.webUrl}/auth/verify?token=${token}`;
@@ -47,7 +65,6 @@ export default async function authRoutes(app: FastifyInstance, ctx: AppCtx) {
       to: email, subject: 'Your Relay sign-in link',
       text: `Sign in to Relay:\n\n${link}\n\nThis link expires in 15 minutes and can be used once. If you didn't request it, ignore this email.`,
     });
-    if (cfg.devLogLoginLinks) req.log.info({ email, link }, 'DEV login link');
     // Same response whether or not the account exists (no account enumeration).
     reply.status(202);
     return { sent: true };
@@ -102,34 +119,76 @@ export default async function authRoutes(app: FastifyInstance, ctx: AppCtx) {
   });
 
   // ---------- TOTP ----------
-  route(app, { method: 'POST', url: '/v1/auth/mfa/totp/setup', summary: 'Begin TOTP enrollment' }, async (req) => {
+  const totpState = (userId: string) => one(sys.pool,
+    `SELECT totp_secret_sealed, totp_pending_secret_sealed, (totp_secret_sealed IS NOT NULL AND mfa_required) AS enabled FROM users WHERE id = $1`, [userId]);
+  const codeMatches = async (sealed: string | null, code: string) => {
+    if (!sealed) return false;
+    const r: any = await verify({ secret: await unseal(ctx.keys, sealed), token: code });
+    return r === true || r?.valid === true;
+  };
+  /** Proof of the CURRENT factor, required to replace or remove an enrolled authenticator. */
+  const requireCurrentCode = async (req: any, userId: string, code: string | undefined, action: string) => {
+    const u = await totpState(userId);
+    if (!u?.enabled) return;
+    if (!code) throw new RelayError('mfa_code_required', 'Enter a current code from your authenticator app to change two-factor settings', 403);
+    if (!(await codeMatches(u.totp_secret_sealed, code))) {
+      await audit(sys.pool, { actor: `user:${userId}`, action: 'auth.mfa.change_denied', detail: { action, reason: 'incorrect_code' }, ip: req.ip });
+      throw invalid('Incorrect code');
+    }
+  };
+
+  route(app, {
+    method: 'POST', url: '/v1/auth/mfa/totp/setup', summary: 'Begin TOTP enrollment (a current code is required when already enrolled)',
+    body: z.object({ currentCode: totpCode.optional() }),
+    config: { idempotency: 'no-store', rateLimit: { max: 10, timeWindow: '5 minutes' } },
+  }, async (req) => {
     const p = requireUser(req);
+    await requireCurrentCode(req, p.userId, req.parsed.body.currentCode, 'reenroll');
     const secret = generateSecret();
-    await sys.query(`UPDATE users SET totp_secret_sealed = $2, mfa_required = false WHERE id = $1`, [p.userId, await seal(ctx.keys, secret)]);
+    // The candidate is stored beside the live secret: an enrolled factor keeps protecting the
+    // account until the new authenticator proves itself via /enable.
+    await sys.query(`UPDATE users SET totp_pending_secret_sealed = $2 WHERE id = $1`, [p.userId, await seal(ctx.keys, secret)]);
+    await audit(sys.pool, { actor: `user:${p.userId}`, action: 'auth.mfa.setup_started', ip: req.ip });
     return { secret, otpauthUrl: generateURI({ issuer: 'Relay', label: p.email, secret }) };
   });
 
   const checkTotp = async (userId: string, code: string) => {
-    const u = await one(sys.pool, `SELECT totp_secret_sealed FROM users WHERE id = $1`, [userId]);
+    const u = await totpState(userId);
     if (!u?.totp_secret_sealed) throw invalid('TOTP is not set up');
-    const secret = await unseal(ctx.keys, u.totp_secret_sealed);
-    const r: any = await verify({ secret, token: code });
-    return r === true || r?.valid === true;
+    return codeMatches(u.totp_secret_sealed, code);
   };
 
   route(app, {
-    method: 'POST', url: '/v1/auth/mfa/totp/enable', summary: 'Confirm TOTP enrollment', body: z.object({ code: z.string().regex(/^\d{6}$/) }),
+    method: 'POST', url: '/v1/auth/mfa/totp/enable', summary: 'Confirm TOTP enrollment', body: z.object({ code: totpCode }),
+    config: { rateLimit: { max: 10, timeWindow: '5 minutes' } },
   }, async (req) => {
     const p = requireUser(req);
-    if (!(await checkTotp(p.userId, req.parsed.body.code))) throw invalid('Incorrect code');
-    await sys.query(`UPDATE users SET mfa_required = true WHERE id = $1`, [p.userId]);
+    const u = await totpState(p.userId);
+    // Legacy in-progress enrollments (secret written before pending secrets existed, never enabled).
+    const candidate = u?.totp_pending_secret_sealed ?? (u && !u.enabled ? u.totp_secret_sealed : null);
+    if (!candidate) throw invalid('Start TOTP setup first');
+    if (!(await codeMatches(candidate, req.parsed.body.code))) throw invalid('Incorrect code');
+    await sys.query(`UPDATE users SET totp_secret_sealed = $2, totp_pending_secret_sealed = NULL, mfa_required = true WHERE id = $1`, [p.userId, candidate]);
     await sys.query(`UPDATE sessions SET mfa_passed = true WHERE id = $1`, [p.sessionId]);
-    await audit(sys.pool, { actor: `user:${p.userId}`, action: 'auth.mfa.enabled', ip: req.ip });
+    await audit(sys.pool, { actor: `user:${p.userId}`, action: u!.enabled ? 'auth.mfa.reenrolled' : 'auth.mfa.enabled', ip: req.ip });
     return { ok: true };
   });
 
   route(app, {
-    method: 'POST', url: '/v1/auth/mfa/totp/verify', summary: 'Pass the second factor for this session', body: z.object({ code: z.string().regex(/^\d{6}$/) }),
+    method: 'POST', url: '/v1/auth/mfa/totp/disable', summary: 'Turn off TOTP (requires a current code)', body: z.object({ code: totpCode }),
+    config: { rateLimit: { max: 10, timeWindow: '5 minutes' } },
+  }, async (req) => {
+    const p = requireUser(req);
+    const u = await totpState(p.userId);
+    if (!u?.enabled) throw invalid('Two-factor authentication is not enabled');
+    await requireCurrentCode(req, p.userId, req.parsed.body.code, 'disable');
+    await sys.query(`UPDATE users SET totp_secret_sealed = NULL, totp_pending_secret_sealed = NULL, mfa_required = false WHERE id = $1`, [p.userId]);
+    await audit(sys.pool, { actor: `user:${p.userId}`, action: 'auth.mfa.disabled', ip: req.ip });
+    return { ok: true };
+  });
+
+  route(app, {
+    method: 'POST', url: '/v1/auth/mfa/totp/verify', summary: 'Pass the second factor for this session', body: z.object({ code: totpCode }),
     config: { rateLimit: { max: 10, timeWindow: '5 minutes' } },
   }, async (req) => {
     const p = requireUser(req);

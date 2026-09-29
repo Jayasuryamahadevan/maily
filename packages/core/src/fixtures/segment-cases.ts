@@ -6,7 +6,7 @@
  * side (which uses a `now` argument) see the same picture. Keep event times well away from window
  * boundaries so the few milliseconds between the two clocks never matter.
  *
- * List and segment ids are symbolic (`list:vip`); the SQL test maps them to real uuids with
+ * List and segment ids are symbolic uuids (VIP, NEWS, OLD); the SQL test maps them to real uuids with
  * `resolveIds()` before compiling.
  */
 import type { EvalProfile, ProfileField, SegmentGroup, SegmentNode } from '../segment.js';
@@ -41,48 +41,65 @@ const DAY = 86_400_000;
 const LOADED_AT = Date.now();
 export const isoDaysAgo = (d: number) => new Date(LOADED_AT - d * DAY).toISOString();
 
-export const LIST_IDS = ['list:vip', 'list:news'] as const;
-export const SEGMENT_IDS = ['seg:old'] as const;
+// Symbolic ids are uuid-shaped because validateSegment requires uuids; the SQL test maps them to real rows.
+const VIP = 'a0000000-0000-4000-8000-00000000f001';
+const NEWS = 'a0000000-0000-4000-8000-00000000f002';
+const OLD = 'a0000000-0000-4000-8000-00000000f003';
+export const LIST_IDS = [VIP, NEWS] as const;
+export const SEGMENT_IDS = [OLD] as const;
 
 export const POPULATION: FixtureProfile[] = [
   {
     key: 'alice',
     fields: { email: 'alice@example.com', first_name: 'Alice', country: 'US', email_consent: 'subscribed', timezone: 'America/New_York' },
     createdDaysAgo: 10,
-    properties: { vip: true, lifetime_value: 250, orders: '3', tier: 'Gold', signup: '2026-01-15T00:00:00Z', last_seen: isoDaysAgo(2) },
+    properties: {
+      vip: true, lifetime_value: 250, orders: '3', tier: 'Gold', signup: '2026-01-15T00:00:00Z', last_seen: isoDaysAgo(2),
+      // Grammar edge cases (see the value grammar in segment.ts): each has a case below.
+      dt_local: '2026-01-15T10:00:00', offs: '2026-01-15T10:00:00+05:30', when_word: 'yesterday', us_date: '01/15/2026',
+      nanv: 'NaN', inf: 'Infinity', numish: '0x10', obj: { a: 1 }, feb30: '2026-02-30', precise: '2026-01-15T10:00:00.0009Z',
+      numf: 1.5, tabbed: '\tgold', dz: '2026-01-15Z',
+    },
     events: [
       { metric: 'Placed Order', daysAgo: 2, properties: { value: 120, category: 'shoes' } },
       { metric: 'Placed Order', daysAgo: 40, properties: { value: 30, category: 'hats' } },
       { metric: 'Opened Email', daysAgo: 1 },
       { metric: 'Clicked Email', daysAgo: 1 },
     ],
-    lists: ['list:vip'],
+    lists: [VIP],
     segments: [],
   },
   {
     key: 'bob',
     fields: { email: 'bob@example.org', first_name: 'Bob', country: 'ca', email_consent: 'unsubscribed' },
     createdDaysAgo: 100,
-    properties: { lifetime_value: '80.5', orders: 1, tier: ' gold ', signup: '2025-06-01', last_seen: isoDaysAgo(50) },
+    properties: {
+      lifetime_value: '80.5', orders: 1, tier: ' gold ', signup: '2025-06-01', last_seen: isoDaysAgo(50),
+      dt_local: '2026-01-15 09:59:59', offs: '2026-01-15T10:00:00Z', when_word: 'now', us_date: 'January 15 2026',
+      nanv: 5, inf: 10, numish: '1_000', obj: 'a', feb30: '2026-02-28', numf: '1.50', tabbed: 'gold  ', dz: '2026-01-15T00:00Z',
+    },
     events: [
       { metric: 'Opened Email', daysAgo: 2, isMachine: true },
       { metric: 'Opened Email', daysAgo: 3, isMachine: true },
       { metric: 'Viewed Product', daysAgo: 1, properties: { name: 'Red Shoe' } },
     ],
-    lists: ['list:news'],
+    lists: [NEWS],
     segments: [],
   },
   {
     key: 'carol',
     fields: { email: 'carol@example.com', first_name: null, country: null, email_consent: 'never_subscribed' },
-    properties: { lifetime_value: 'n/a', tier: '', vip: false, note: "O'Reilly; DROP TABLE profiles; --" },
+    properties: {
+      lifetime_value: 'n/a', tier: '', vip: false, note: "O'Reilly; DROP TABLE profiles; --",
+      when_word: 'epoch', nanv: '-Infinity', numish: '1e3', obj: [1, 2], precise: '2026-01-15T10:00:00.001Z', numf: 2,
+    },
     events: [
       { metric: 'Placed Order', daysAgo: 1, properties: { value: '15' } },
       { metric: 'Placed Order', daysAgo: 5, properties: { value: '15' } },
       { metric: 'Placed Order', daysAgo: 20, properties: { value: '15' } },
       { metric: 'Opened Email', daysAgo: 1 },
     ],
-    lists: ['list:vip', 'list:news'],
+    lists: [VIP, NEWS],
     segments: [],
   },
   {
@@ -97,13 +114,13 @@ export const POPULATION: FixtureProfile[] = [
   {
     key: 'erin',
     fields: { email: 'ERIN@Example.com', first_name: 'Erin', country: 'US', email_consent: 'subscribed' },
-    properties: { lifetime_value: 1000, orders: 10, signup: 'not a date', 'weird key.with dots': 'x', $special: 'yes' },
+    properties: { lifetime_value: 1000, orders: 10, signup: 'not a date', 'weird key.with dots': 'x', $special: 'yes', numish: ' +5 ', inf: '1e400' },
     events: [
       { metric: 'Placed Order', daysAgo: 100 },
       { metric: 'Checkout Started', daysAgo: 1 },
     ],
     lists: [],
-    segments: ['seg:old'],
+    segments: [OLD],
   },
 ];
 
@@ -170,17 +187,44 @@ const RAW: [string, SegmentGroup, string[], boolean?][] = [
   ['humanOnly false counts machine opens', all(E('Opened Email', 'at_least', { count: 2, humanOnly: false })), ['bob']],
   ['event none ignores machine opens', all(E('Opened Email', 'none')), ['bob', 'dave', 'erin']],
   // --- membership ---
-  ['in list', all({ type: 'list', id: 'list:vip', in: true }), ['alice', 'carol']],
-  ['not in list', all({ type: 'list', id: 'list:news', in: false }), ['alice', 'dave', 'erin']],
-  ['in segment', all({ type: 'segment', id: 'seg:old', in: true }), ['erin']],
+  ['in list', all({ type: 'list', id: VIP, in: true }), ['alice', 'carol']],
+  ['not in list', all({ type: 'list', id: NEWS, in: false }), ['alice', 'dave', 'erin']],
+  ['in segment', all({ type: 'segment', id: OLD, in: true }), ['erin']],
   // --- composition ---
   ['nested any/all/not', {
     any: [
       all(P('email_consent', 'eq', 'subscribed'), P('country', 'eq', 'us')),
-      { not: { type: 'list', id: 'list:vip', in: true } },
+      { not: { type: 'list', id: VIP, in: true } },
     ],
   }, ['alice', 'bob', 'dave', 'erin']],
   ['not of all', { not: all(P('country', 'eq', 'US'), E('Placed Order', 'at_least', { count: 1, withinDays: 7 })) }, ['bob', 'carol', 'dave', 'erin']],
+  // --- value grammar: every former core/SQL divergence (the SQL test runs these in a non-UTC session) ---
+  ['offset-less datetime is UTC', all(P('properties.dt_local', 'gte', '2026-01-15T10:00:00Z')), ['alice']],
+  ['offset-less target is UTC', all(P('properties.dt_local', 'lt', '2026-01-15T10:00:00')), ['bob']],
+  ['explicit offsets are honoured', all(P('properties.offs', 'lt', '2026-01-15T05:00:00Z')), ['alice']],
+  ['date-only value compares as UTC midnight', all(P('properties.signup', 'gte', '2026-01-15T00:00:00+00:00')), ['alice']],
+  ['words are not timestamps (yesterday/now/epoch)', all(P('properties.when_word', 'lt', '2100-01-01')), []],
+  ['word targets are not timestamps', all(P('properties.signup', 'lt', 'now')), []],
+  ['US and prose dates are not timestamps', all(P('properties.us_date', 'lt', '2100-01-01')), []],
+  ['offset without a time is not a timestamp', all(P('properties.dz', 'lt', '2100-01-01')), ['bob']],
+  ['impossible calendar dates are not timestamps', all(P('properties.feb30', 'gt', '2000-01-01')), ['bob']],
+  ['timestamps compare at millisecond precision', all(P('properties.precise', 'gt', '2026-01-15T10:00:00Z')), ['carol']],
+  ['sub-millisecond digits are truncated', all(P('properties.precise', 'lte', '2026-01-15T10:00:00.000Z')), ['alice']],
+  ['NaN never matches a comparison', all(P('properties.nanv', 'gt', 0)), ['bob']],
+  ['NOT over NaN comparison includes it', { not: P('properties.nanv', 'gt', 0) }, ['alice', 'carol', 'dave', 'erin']],
+  ['Infinity and overflow never match', all(P('properties.inf', 'gt', 5)), ['bob']],
+  ['hex and underscores are not numbers; exponents and signs are', all(P('properties.numish', 'gt', 1)), ['carol', 'erin']],
+  ['objects and arrays exist', all(P('properties.obj', 'exists')), ['alice', 'bob', 'carol']],
+  ['objects and arrays never compare as text', all(P('properties.obj', 'contains', 'a')), ['bob']],
+  ['neq treats objects and arrays as missing', all(P('properties.obj', 'neq', 'a')), ['alice', 'carol', 'dave', 'erin']],
+  ['in never matches an array value', all(P('properties.obj', 'in', ['[1, 2]', '[1,2]', 'a'])), ['bob']],
+  ['JSON number eq compares numerically; numeric strings as text', all(P('properties.numf', 'eq', '1.50')), ['alice', 'bob']],
+  ['numeric-string value vs number target compares as text', all(P('properties.numf', 'eq', 1.5)), ['alice']],
+  ['JSON number in compares numerically', all(P('properties.numf', 'in', ['2.0', 'x'])), ['carol']],
+  ['only ASCII spaces are trimmed', all(P('properties.tabbed', 'eq', 'gold')), ['bob']],
+  // --- invalid membership ids (rejected by validation; stored legacy rows must still evaluate) ---
+  ['non-uuid list id is never a member', all({ type: 'list', id: 'not-a-uuid', in: true }), [], true],
+  ['non-uuid segment id: not-in matches everyone', all({ type: 'segment', id: "x'::uuid", in: false }), ['alice', 'bob', 'carol', 'dave', 'erin'], true],
   // --- hostile input: must be treated as data ---
   ['injection in value', all(P('properties.note', 'eq', "O'Reilly; DROP TABLE profiles; --")), ['carol']],
   ['injection in in-list', all(P('country', 'in', ["x'); DELETE FROM profiles; --", 'US'])), ['alice', 'erin']],

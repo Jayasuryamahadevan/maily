@@ -183,6 +183,7 @@ export const BACKFILL_QUERIES = {
         totalPriceSet { shopMoney { amount currencyCode } }
         totalRefundedSet { shopMoney { amount currencyCode } }
         refunds { id createdAt totalRefundedSet { shopMoney { amount currencyCode } } }
+        fulfillments { createdAt }
         lineItems {
           edges {
             node {

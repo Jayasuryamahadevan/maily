@@ -31,6 +31,9 @@ export default function SecurityPage() {
   const [totp, setTotp] = useState<TotpSetup | null>(null);
   const [code, setCode] = useState('');
   const [totpMsg, setTotpMsg] = useState<string | null>(null);
+  // Changing an enrolled authenticator requires a code from the CURRENT one.
+  const [mode, setMode] = useState<'idle' | 'reconfigure' | 'disable'>('idle');
+  const [currentCode, setCurrentCode] = useState('');
 
   const register = useMutation(async () => {
     setPkMsg(null);
@@ -41,7 +44,7 @@ export default function SecurityPage() {
     } catch (e) {
       const n = (e as Error).name;
       if (n === 'NotAllowedError' || n === 'AbortError') { setPkMsg('Passkey registration was cancelled.'); return; }
-      if (n === 'InvalidStateError') throw new Error('This device already has a passkey registered for your account.');
+      if (n === 'InvalidStateError') throw new Error('This device already has a passkey registered for your account.', { cause: e });
       throw e;
     }
     await api.post('/auth/passkeys/register/verify', { response, name: pkName.trim() || undefined });
@@ -52,13 +55,22 @@ export default function SecurityPage() {
 
   const setup = useMutation(async () => {
     setTotpMsg(null);
-    const r = await api.post<TotpSetup>('/auth/mfa/totp/setup');
+    const r = await api.post<TotpSetup>('/auth/mfa/totp/setup', user?.mfaEnabled ? { currentCode } : {});
     setTotp(r);
+    setMode('idle');
+    setCurrentCode('');
+  });
+  const disable = useMutation(async () => {
+    await api.post('/auth/mfa/totp/disable', { code: currentCode });
+    setMode('idle');
+    setCurrentCode('');
+    setTotpMsg('Authenticator app turned off. Add a passkey or set up an authenticator again to keep your account protected.');
+    await refresh();
   });
   const enable = useMutation(async () => {
     await api.post('/auth/mfa/totp/enable', { code });
     setTotp(null); setCode('');
-    setTotpMsg('Authenticator app enabled. You’ll be asked for a code when you sign in.');
+    setTotpMsg(user?.mfaEnabled ? 'New authenticator app confirmed. The old one no longer works.' : 'Authenticator app enabled. You’ll be asked for a code when you sign in.');
     await refresh();
   });
 
@@ -93,9 +105,34 @@ export default function SecurityPage() {
 
       <Card title="Authenticator app (TOTP)" id="totp">
         <div className="stack">
-          {user.mfaEnabled && !totp && <p className="muted">An authenticator app is enabled. Setting it up again replaces the existing secret.</p>}
-          {!totp && <div><Button variant={user.mfaEnabled ? 'default' : 'primary'} loading={setup.pending} onClick={() => void setup.run()}>{user.mfaEnabled ? 'Reconfigure authenticator app' : 'Set up authenticator app'}</Button></div>}
-          <ErrorBanner error={setup.error} title="Could not start setup" />
+          {!user.mfaEnabled && !totp && <div><Button variant="primary" loading={setup.pending} onClick={() => void setup.run()}>Set up authenticator app</Button></div>}
+          {user.mfaEnabled && !totp && mode === 'idle' && (
+            <div className="stack-sm">
+              <p className="muted">An authenticator app is protecting your account. To replace or remove it, you’ll need a current code from it.</p>
+              <div className="row">
+                <Button onClick={() => { setMode('reconfigure'); setCurrentCode(''); setup.reset(); }}>Replace authenticator app</Button>
+                <Button variant="danger" onClick={() => { setMode('disable'); setCurrentCode(''); disable.reset(); }}>Turn off</Button>
+              </div>
+            </div>
+          )}
+          {user.mfaEnabled && !totp && mode !== 'idle' && (
+            <form className="stack-sm" onSubmit={(e) => { e.preventDefault(); if (/^\d{6}$/.test(currentCode)) void (mode === 'reconfigure' ? setup.run() : disable.run()); }}>
+              <p className="muted">{mode === 'reconfigure'
+                ? 'Enter a code from your current authenticator app. Your existing app keeps working until the new one is confirmed.'
+                : 'Enter a code from your authenticator app to turn two-factor authentication off.'}</p>
+              {mode === 'disable' && role === 'owner' && !user.hasPasskey && <Alert tone="warn">Owners should always use multi-factor authentication. Add a passkey first.</Alert>}
+              <div className="row" style={{ alignItems: 'flex-end' }}>
+                <TextField label="Current 6-digit code" inputMode="numeric" autoComplete="one-time-code" maxLength={6} value={currentCode}
+                  onChange={(e) => setCurrentCode(e.target.value.replace(/\D/g, '').slice(0, 6))} />
+                <Button type="submit" variant={mode === 'disable' ? 'danger' : 'primary'} loading={setup.pending || disable.pending} disabled={currentCode.length !== 6}>
+                  {mode === 'reconfigure' ? 'Continue' : 'Turn off two-factor'}
+                </Button>
+                <Button variant="ghost" onClick={() => { setMode('idle'); setCurrentCode(''); }}>Cancel</Button>
+              </div>
+              <ErrorBanner error={disable.error} title="Couldn’t turn off two-factor" />
+            </form>
+          )}
+          <ErrorBanner error={setup.error} title={user.mfaEnabled ? 'Couldn’t start replacing your authenticator' : 'Could not start setup'} />
           {totp && (
             <div className="stack">
               <ol className="list-disc" style={{ listStyle: 'decimal' }}>

@@ -20,7 +20,11 @@ interface FormState {
   smartSendingHours: string;
   touch: BrandSettings['attribution']['touch']; windowHours: string;
   doubleOptInDefault: boolean;
+  storefrontHosts: string;
 }
+
+const HOST_RE = /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
+const parseHosts = (s: string) => [...new Set(s.split(/[\s,]+/).map((h) => h.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '')).filter(Boolean))];
 
 function fromBrand(b: Brand): FormState {
   return {
@@ -30,6 +34,7 @@ function fromBrand(b: Brand): FormState {
     smartSendingHours: String(b.settings?.smartSendingHours ?? 16),
     touch: b.settings?.attribution?.touch ?? 'click', windowHours: String(b.settings?.attribution?.windowHours ?? 72),
     doubleOptInDefault: b.settings?.doubleOptInDefault ?? true,
+    storefrontHosts: (b.settings?.storefrontHosts ?? []).join('\n'),
   };
 }
 
@@ -68,6 +73,8 @@ export default function GeneralSettingsPage() {
       attribution: { touch: f.touch, windowHours: Math.max(1, Number(f.windowHours) || 72) },
       doubleOptInDefault: f.doubleOptInDefault,
     };
+    const hosts = parseHosts(f.storefrontHosts);
+    if (hosts.length || b.settings?.storefrontHosts?.length) settings.storefrontHosts = hosts;
     if (JSON.stringify(settings) !== JSON.stringify(b.settings)) body.settings = settings;
     if (Object.keys(body).length === 0) { setSaved('No changes to save.'); return b; }
     const updated = await api.patch<Brand>(bp(brandId, ''), body);
@@ -81,7 +88,10 @@ export default function GeneralSettingsPage() {
   if (!brand || !form) return <Card><SkeletonRows rows={8} label="Loading brand settings" /></Card>;
 
   const set = <K extends keyof FormState>(k: K, v: FormState[K]) => { setSaved(null); setForm({ ...form, [k]: v }); };
-  const onSubmit = (e: FormEvent) => { e.preventDefault(); void save.run(form); };
+  const hostList = parseHosts(form.storefrontHosts);
+  const badHosts = hostList.filter((h) => !HOST_RE.test(h));
+  const hostError = badHosts.length ? `Not a hostname: ${badHosts.join(', ')}` : hostList.length > 20 ? 'At most 20 hostnames.' : null;
+  const onSubmit = (e: FormEvent) => { e.preventDefault(); if (!hostError) void save.run(form); };
   const windowH = Number(form.windowHours);
 
   return (
@@ -160,6 +170,13 @@ export default function GeneralSettingsPage() {
               {(form.touch === 'click_or_human_open' || windowH > 120) && (
                 <Alert tone="warn">This setting will attribute more revenue than the default and is more likely to over-credit email.</Alert>
               )}
+            </div>
+          </Card>
+          <Card title="Storefront tracking" id="storefront">
+            <div className="stack-sm">
+              <TextAreaField label="Storefront hostnames" rows={3} value={form.storefrontHosts} error={hostError}
+                placeholder={'shop.example.com\nexample.myshopify.com'} onChange={(e) => set('storefrontHosts', e.target.value)}
+                hint="One per line. Page and product links on browser events (Shopify pixel, POST /v1/track) are kept only when they point at one of these hosts; other URLs are dropped so visitors’ referrers and tokens aren’t stored." />
             </div>
           </Card>
         </fieldset>

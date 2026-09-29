@@ -1,7 +1,7 @@
 'use client';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { AppShell, SessionGate } from '@/components/shell/AppShell';
 import { Card, PageHeader } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
@@ -17,10 +17,10 @@ function OrgCard({ org, onAddBrand }: { org: WhoamiOrg; onAddBrand: () => void }
   const canCreate = roleAtLeast(org.role, 'admin');
   return (
     <Card
-      title={<span className="row">{org.kind === 'agency' ? <Link href={`/o/${org.id}`}>{org.name}</Link> : org.name}</span>}
+      title={<span className="row"><Link href={`/o/${org.id}`}>{org.name}</Link></span>}
       actions={<><Badge tone={org.kind === 'agency' ? 'accent' : 'outline'} icon={org.kind === 'agency' ? '▦' : '◆'}>{org.kind === 'agency' ? 'Agency' : 'Brand'}</Badge><Badge tone="outline">{humanize(org.role)}</Badge></>}
       footer={<>
-        {org.kind === 'agency' && <Link className="btn btn-sm" href={`/o/${org.id}`}>Open portfolio</Link>}
+        <Link className="btn btn-sm" href={`/o/${org.id}`}>{org.kind === 'agency' ? 'Open portfolio' : 'Manage organization'}</Link>
         {canCreate && <Button size="sm" onClick={onAddBrand}>+ Add brand</Button>}
       </>}
     >
@@ -49,7 +49,7 @@ function Home() {
   const router = useRouter();
   const [brandFor, setBrandFor] = useState<string | null>(null);
   const [creatingOrg, setCreatingOrg] = useState(false);
-  const orgs = whoami?.orgs ?? [];
+  const orgs = useMemo(() => whoami?.orgs ?? [], [whoami]);
 
   useEffect(() => {
     if (orgs.length === 1 && orgs[0]!.kind === 'brand' && orgs[0]!.brands.length === 1) router.replace(`/b/${orgs[0]!.brands[0]!.id}`);
@@ -59,7 +59,7 @@ function Home() {
   const firstEmpty = orgs.find((o) => o.brands.length === 0 && roleAtLeast(o.role, 'admin'));
 
   return (
-    <AppShell nav={[{ items: [{ href: '/', label: 'Organizations', icon: '▦', exact: true }] }]} topbar={<span className="topbar-title">Organizations</span>}>
+    <AppShell nav={[{ items: [{ href: '/', label: 'Organizations', icon: 'organization', exact: true }] }]} topbar={<span className="topbar-title">Organizations</span>}>
       {onboarding ? (
         <div className="stack-lg" style={{ maxWidth: 640 }}>
           <PageHeader title="Welcome to Relay" description="Create an organization to get started. Every send, skip and dollar in Relay is explainable — let’s set up the brand you’ll send for." />

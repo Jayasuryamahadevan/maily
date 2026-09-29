@@ -1,10 +1,11 @@
 /**
  * Periodic work. In production this runs in every worker; each tick is safe to run concurrently
- * because it only enqueues deduplicated jobs or claims rows with SKIP LOCKED.
+ * because it only enqueues deduplicated jobs, claims rows with SKIP LOCKED, or runs idempotent
+ * maintenance statements. Never send mail or do per-tenant business work inline here.
  */
-import { many, enqueue, reapExpired, evaluateSegmentsForProfiles, pruneLimitState } from '@relay/db';
+import { many, enqueue, reapExpired, evaluateSegmentsForProfiles, pruneLimitState, redactError } from '@relay/db';
 import type { Ctx } from './context.js';
-import { retryDeferred } from './campaigns.js';
+import { enqueueDeferredRetries } from './campaigns.js';
 import { pendingWebhooks } from './feedback.js';
 
 interface Task { name: string; everyMs: number; run: (ctx: Ctx) => Promise<unknown> }
@@ -27,19 +28,37 @@ export const TASKS: Task[] = [
       for (const c of due) await enqueue(ctx.db.pool, 'campaign.prepare', { campaignId: c.id }, { brandId: c.brand_id, lane: 'bulk', dedupeKey: c.id });
     },
   },
-  { name: 'deferred-messages', everyMs: 60_000, run: (ctx) => retryDeferred(ctx) },
+  // Quiet-hours / capacity deferrals: one deduplicated bulk job per campaign (campaign.retry_deferred).
+  { name: 'deferred-messages', everyMs: 60_000, run: (ctx) => enqueueDeferredRetries(ctx) },
+  {
+    // Safety net for accounting left pending by a fault after provider acceptance (see send.ts).
+    name: 'message-accounting', everyMs: 300_000, run: async (ctx) => {
+      const brands = await many(ctx.db.pool, `SELECT DISTINCT brand_id FROM messages WHERE accounting_pending AND sent_at < now() - interval '2 minutes' LIMIT 500`);
+      for (const b of brands) await enqueue(ctx.db.pool, 'message.accounting', {}, { brandId: b.brand_id, lane: 'maintenance', dedupeKey: `accounting:${b.brand_id}` });
+    },
+  },
   {
     // Incremental segments: only profiles that changed since the last pass.
     name: 'dirty-segments', everyMs: 10_000, run: async (ctx) => {
       const brands = await many(ctx.db.pool, `SELECT DISTINCT brand_id FROM dirty_profiles LIMIT 200`);
+      let failed = 0;
       for (const { brand_id } of brands) {
-        await ctx.db.tx(async (tx) => {
-          const rows = await many(tx, `DELETE FROM dirty_profiles WHERE (brand_id, profile_id) IN
-              (SELECT brand_id, profile_id FROM dirty_profiles WHERE brand_id = $1 ORDER BY marked_at LIMIT 2000 FOR UPDATE SKIP LOCKED)
-            RETURNING profile_id`, [brand_id]);
-          await evaluateSegmentsForProfiles(tx, brand_id, rows.map((r) => r.profile_id));
-        });
+        // Isolated per brand: one tenant's broken segment rolls back only its own batch (the dirty
+        // rows stay for the next pass) and cannot starve every other brand's evaluation.
+        try {
+          await ctx.db.tx(async (tx) => {
+            const rows = await many(tx, `DELETE FROM dirty_profiles WHERE (brand_id, profile_id) IN
+                (SELECT brand_id, profile_id FROM dirty_profiles WHERE brand_id = $1 ORDER BY marked_at LIMIT 2000 FOR UPDATE SKIP LOCKED)
+              RETURNING profile_id`, [brand_id]);
+            const res = await evaluateSegmentsForProfiles(tx, brand_id, rows.map((r) => r.profile_id));
+            if (res.failed.length) ctx.log.warn({ brandId: brand_id, failedSegments: res.failed.length }, 'segments marked eval_status=error');
+          });
+        } catch (e) {
+          failed++;
+          ctx.log.error({ brandId: brand_id, err: redactError(e) }, 'incremental segment evaluation failed for brand');
+        }
       }
+      return failed;
     },
   },
   {
@@ -102,7 +121,7 @@ export function startScheduler(ctx: Ctx, signal: AbortSignal) {
     const tick = async () => {
       if (running || signal.aborted) return;
       running = true;
-      try { await t.run(ctx); } catch (e) { ctx.log.error({ err: e, task: t.name }, 'scheduled task failed'); } finally { running = false; }
+      try { await t.run(ctx); } catch (e) { ctx.log.error({ err: redactError(e), task: t.name }, 'scheduled task failed'); } finally { running = false; }
     };
     timers.push(setInterval(tick, t.everyMs));
     setTimeout(tick, 1_000 + Math.random() * 2_000);

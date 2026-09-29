@@ -4,7 +4,7 @@
  * Payloads are bounded so one tool call cannot flood the model's context.
  */
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
-import { RelayApiError, type Page, type ProfileExplanation, type MessageDecision, type FlowRun } from '@relay/sdk';
+import { RelayApiError, type Page, type ProfileExplanation, type MessageDecision, type ExplainFlowRun } from '@relay/sdk';
 
 export const MAX_ITEMS = 50;
 const MAX_STRING = 4000;
@@ -38,7 +38,6 @@ export function ok(summary: string, data?: unknown, o: { maxString?: number } = 
   }
   if (json.length > MAX_JSON_CHARS) {
     payload = { truncated: true, note: 'Result too large to return in full; narrow the request.', preview: json.slice(0, MAX_JSON_CHARS) };
-    json = JSON.stringify(payload);
   }
   const structured = payload !== null && typeof payload === 'object' && !Array.isArray(payload)
     ? (payload as Record<string, unknown>)
@@ -64,6 +63,7 @@ const HINTS: Record<string, string> = {
   invalid_request: 'Fix the input using the error details and try again.',
   conflict: 'The resource is in a state that does not allow this (e.g. not a draft), or an idempotency key was reused with a different body.',
   rate_limited: 'Rate limit hit even after automatic retries; wait before trying again.',
+  preflight_failed: 'The campaign failed preflight (see details.blocking). Fix the blocking issues, re-run campaign_preflight, then try again.',
   blocked: 'Relay blocked this action for compliance or deliverability reasons. Explain the reason to the user; do not try to work around it.',
 };
 
@@ -117,12 +117,12 @@ function describeDecision(d: MessageDecision): string {
   }
 }
 
-function describeRun(r: FlowRun): string {
+function describeRun(r: ExplainFlowRun): string {
   const steps = r.steps ?? [];
   const last = steps.slice(-3).map((s) => `${s.node ?? '∅'}:${s.kind}${s.note ? ` (${s.note})` : ''}`).join(' → ');
   return `Flow ${r.flowName ?? r.flowId} run ${r.id}: ${r.status}${r.holdout ? ' [HOLDOUT: no sends by design]' : ''}` +
     `${r.exitReason ? `, exit reason ${r.exitReason}` : ''}${r.currentNode ? `, at node ${r.currentNode}` : ''}` +
-    `${r.nextRunAt ? `, next step ${r.nextRunAt}` : ''}, started ${r.startedAt}${last ? `; last steps: ${last}` : ''}`;
+    `${r.nextRunAt ? `, next step ${r.nextRunAt}` : ''}, started ${r.startedAt}${r.finishedAt ? `, finished ${r.finishedAt}` : ''}${last ? `; last steps: ${last}` : ''}`;
 }
 
 export interface ExplainFilter { flowId?: string; campaignId?: string; limit?: number }

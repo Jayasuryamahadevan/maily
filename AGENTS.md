@@ -136,7 +136,9 @@ There are three lanes:
 - `maintenance`: breakers, domains, privacy, exports and cleanup.
 
 `packages/db/src/queue.ts` uses `FOR UPDATE SKIP LOCKED`, durable leases, retry/backoff, dead
-lettering, and a per-brand fairness attempt. Never replace it with in-memory counters or timers.
+lettering, and a per-brand fairness attempt. `apps/worker/src/main.ts` renews a job's lease every 40 s
+(`heartbeat()`); `complete()`/`fail()` only apply while `locked_by` and `attempts` still match. A
+handler that loses its lease receives an aborted signal and must stop (campaign batches do). Never replace it with in-memory counters or timers.
 When a request changes state and needs asynchronous work, insert the job using `enqueue()` inside
 the same database transaction as the state change.
 
@@ -210,6 +212,15 @@ Important semantics:
 
 - The message idempotency key has at-most-once behaviour. If a worker died after provider
   hand-off, retrying finds `sending`, records `failed` as ambiguous, and **does not resend**.
+- Ownership of a message is an exclusive claim: a random `claim_token` plus lease on the
+  `messages` row. Every status write checks the token. The per-profile advisory lock, the
+  smart-sending re-check (which counts in-flight `sending` messages), the capacity reservation and the
+  move to `sending` happen in one transaction, so concurrent callers cannot both reach the provider.
+- Provider errors are either definite (never accepted: SMTP 4xx/5xx reply, SES 4xx/throttling,
+  connection never opened), which requeue and release capacity, or ambiguous (timeout/reset after
+  hand-off, SES 5xx, no MessageId), which are recorded as failed `ambiguous:` and never resent.
+- `sent` + provider id are persisted immediately after hand-off; rollups, billing and the Received
+  Email event complete exactly once via `accounting_pending`.
 - Tests bypass audience/consent checks only; they do not bypass auth or suppression.
 - Marketing sends require subscribed consent, no suppression, approved/eligible brand, aligned
   verified domain (except the explicit local SMTP development escape hatch), quiet-hours/smart-send
@@ -246,12 +257,25 @@ durations, percentage splits, re-entry, and rejects cycles because a cycle could
 mail. The pure `step()` interpreter must not gain database/provider side effects. The worker owns
 persistence and effect execution in `apps/worker/src/flows.ts`.
 
+Live flows send the template versions pinned on their flow version (`flow_versions.template_versions`,
+set at activation or live edit). A template edit does not reach live mail until a human with
+`flows:activate` adopts it (`refresh-content`), and a segment edit that affects a live flow also needs
+`flows:activate`. Run status writes are guarded (`status IN` live states), so terminal states are
+sticky and a concurrent exit can't be undone; `mayAct()` re-checks the run before every send. An
+event that arrives while a run is leased is stored on `flow_runs.pending_event_*` and applied on the
+next tick.
+
 Flow versions are immutable for an existing run: editing a live flow creates a new version, while
 existing runs finish the version that started them. Flow-entry idempotency, advisory locking, and
 re-entry policy jointly prevent duplicate run entry. `flow_run_steps` and `flow_entry_rejections`
 are product features, not debug noise—do not remove them.
 
 ### D. Shopify and SES feedback
+
+Backfill/reconcile emit the same order events as webhooks under fixed per-order keys; old or
+backfilled events never drive flows. Refunds are a ledger (`order_refunds`) keyed by refund id, in
+shop currency. Compliance requests fan out to every brand that ever held a shop
+(`shopify_shop_brands`). Webhooks must be fresh (Shopify triggered-at ≤ 72 h; SNS ≤ 2 h).
 
 Webhook HTTP handlers validate the exact raw bytes, store a deduplicated `inbound_webhooks` row,
 enqueue work, and return promptly. Worker code performs the business work. Shopify delivery may be
@@ -262,14 +286,20 @@ In production SES SNS topic ARNs must be allowlisted (`SES_SNS_TOPIC_ARNS`), not
 ### E. Profiles, segments and imports
 
 Profile changes mark `dirty_profiles`; the worker incrementally recomputes affected segments.
-Time-relative segments receive a periodic full evaluation. A segment definition has two evaluators:
+Time-relative segments receive a periodic full evaluation. Segments evaluate in dependency order; each
+runs under a savepoint, so a broken segment is marked `eval_status='error'` without blocking the
+others. Membership ids must be UUIDs, and both evaluators follow the value grammar documented in
+`packages/core/src/segment.ts` (the SQL side is migration 0019's `relay_seg_*` helpers). A segment definition has two evaluators:
 pure in-memory logic in `@relay/core` and SQL compilation in `@relay/db`. Keep them equivalent and
 extend their shared tests together.
 
 CSV sources are sensitive data. Uploads are bounded, staged, and parsed only by the worker; raw
 sources are removed after success, validation failure, expiry, or exhausted retries. Imports create
 `never_subscribed` profiles unless the caller explicitly attests to a documented consent source.
-Never add a route that silently bulk-subscribes contacts.
+Never add a route that silently bulk-subscribes contacts. Lifting an `unsubscribe` suppression requires
+fresh consent evidence (`packages/db/src/profiles.ts`); complaints and erasures are never lifted.
+Browser events (`/v1/track`) may only carry links to the brand's own hosts (`apps/api/src/browser-urls.ts`),
+because event properties can reach email hrefs.
 
 ## 6. Non-negotiable safety and security invariants
 
@@ -281,7 +311,11 @@ Never add a route that silently bulk-subscribes contacts.
 3. **Suppression wins.** Unsubscribe, complaint, hard bounce/global invalid address, and manual
    suppression are enforced immediately before send. A removal policy must require fresh consent
    where applicable.
-4. **Humans retain high-impact control.** Agent keys draft by default. Do not expand agent/MCP
+4. **Humans retain high-impact control.** Agent keys draft by default. They may pause a campaign or
+   flow (a safety action), but not cancel, resume, activate, adopt new flow content, or edit segments
+   used by live flows. An agent key can only mint agent keys within its own scopes. Org membership
+   changes follow `apps/api/src/membership-policy.ts`: brand-restricted admins stay within their own
+   brands, and only owners manage owners. Do not expand agent/MCP
    powers or auto-approve live sends/flows without a deliberate product/security decision.
 5. **Use durable state, not process memory.** Scheduling, limits, dedupe, run state and retries
    must survive restarts and multiple workers.

@@ -11,6 +11,7 @@ import { ImportFlowButton, flowIdOf } from '@/components/flows/ImportFlowButton'
 import { BLANK_FLOW, triggerSummary } from '@/components/flows/graph';
 import { api, bp } from '@/lib/api';
 import { useApi, useMutation } from '@/lib/hooks';
+import { useLists } from '@/lib/lookups';
 import type { Flow, FlowDefinition, FlowLibraryItem } from '@/lib/types';
 
 type LibraryResponse = FlowLibraryItem[] | { data: FlowLibraryItem[] };
@@ -19,6 +20,8 @@ export default function NewFlowPage() {
   const { brandId } = useParams<{ brandId: string }>();
   const router = useRouter();
   const lib = useApi<LibraryResponse>(bp(brandId, '/flow-library'));
+  const lists = useLists(brandId);
+  const ctx = { lists: lists.data?.data };
   const items = lib.data ? (Array.isArray(lib.data) ? lib.data : lib.data.data ?? []) : undefined;
   const [blankName, setBlankName] = useState('Untitled flow');
   const [pendingId, setPendingId] = useState<string | null>(null);
@@ -67,7 +70,8 @@ export default function NewFlowPage() {
                     <li key={it.id} className="card gallery-card">
                       <h3>{it.name}</h3>
                       <p>{it.description ?? 'No description.'}</p>
-                      <div className="subtle">{triggerSummary(it.definition?.trigger)}</div>
+                      <div className="subtle">{triggerSummary(it.definition?.trigger, ctx)}</div>
+                      {it.requires?.map((r) => <p key={r} className="small">⚑ {r}</p>)}
                       <div className="row">
                         <Badge tone="outline">{nodes.length} steps</Badge>
                         <Badge tone="outline">{emails} email{emails === 1 ? '' : 's'}</Badge>

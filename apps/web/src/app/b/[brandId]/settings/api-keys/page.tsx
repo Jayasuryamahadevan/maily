@@ -14,8 +14,10 @@ import { fmtDate, fmtRelative } from '@/lib/format';
 import { useApi, useMutation } from '@/lib/hooks';
 import { roleAtLeast } from '@/lib/session';
 import { AGENT_DEFAULT_SCOPES, READ_SCOPES, type ApiKey, type CreatedApiKey, type ListResponse } from '@/lib/types';
+import { useConfirm } from '@/components/ui/ConfirmDialog';
 
 export default function ApiKeysPage() {
+  const { ask, dialog } = useConfirm();
   const { brandId, role } = useBrand();
   const keysQ = useApi<ListResponse<ApiKey> | ApiKey[]>(bp(brandId, '/api-keys'));
   const keys = listData<ApiKey>(keysQ.data).filter((k) => !k.revokedAt);
@@ -49,6 +51,7 @@ export default function ApiKeysPage() {
 
   return (
     <div className="stack-lg">
+      {dialog}
       {secret && (
         <div className="secret-box stack-sm" role="alert">
           <strong>New key “{secret.key.name}” created. This is the only time you’ll see this secret.</strong>
@@ -86,7 +89,7 @@ export default function ApiKeysPage() {
                         <td className="nowrap">{k.expiresAt ? fmtDate(k.expiresAt) : <span className="subtle">No expiry</span>}</td>
                         {canManage && (
                           <td className="right">
-                            <Button size="sm" variant="danger" loading={revoke.pending} onClick={() => { if (window.confirm(`Revoke “${k.name}”? Anything using it will stop working immediately.`)) void revoke.run(k); }}>Revoke</Button>
+                            <Button size="sm" variant="danger" loading={revoke.pending} onClick={() => ask({ title: `Revoke “${k.name}”?`, body: 'Anything using it will stop working immediately. This cannot be undone.', tone: 'danger', confirmLabel: 'Revoke key' }, () => void revoke.run(k))}>Revoke</Button>
                           </td>
                         )}
                       </tr>

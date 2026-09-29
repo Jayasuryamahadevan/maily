@@ -7,6 +7,8 @@ import {
 import { one, many, audit } from '@relay/db';
 import { route, camel } from '../http.js';
 import { requireUser, requireOrg, requireBrand } from '../auth.js';
+import { memberChangeDenial, type MemberAccess } from '../membership-policy.js';
+import { hostOf } from '../browser-urls.js';
 import type { AppCtx } from '../context.js';
 
 const DEFAULT_SETTINGS = { quietHours: null, smartSendingHours: 16, attribution: DEFAULT_ATTRIBUTION, doubleOptInDefault: true };
@@ -52,41 +54,83 @@ export default async function orgRoutes(app: FastifyInstance, ctx: AppCtx) {
     return { data: camel(rows) };
   });
 
+  /**
+   * Membership changes run under the organization row lock, re-reading the actor's own membership
+   * and the target's, so concurrent edits cannot jointly remove the last owner or race a demotion.
+   * Refusals are audited too: probing for escalation is itself worth seeing.
+   */
+  async function changeMembership(req: any, orgId: string, target: { email?: string; userId?: string }, next: MemberAccess | null) {
+    const o = await requireOrg(ctx, req, orgId, 'admin');
+    const action = next ? 'member.upserted' : 'member.removed';
+    const out = await sys.tx(async (tx) => {
+      await tx.query(`SELECT 1 FROM organizations WHERE id = $1 FOR UPDATE`, [orgId]);
+      const me = await one(tx, `SELECT role, brand_ids FROM memberships WHERE org_id = $1 AND user_id = $2`, [orgId, o.user.userId]);
+      if (!me) return { denied: 'Requires admin role' } as const;
+      let user = target.userId
+        ? await one(tx, `SELECT id, email FROM users WHERE id = $1`, [target.userId])
+        : await one(tx, `SELECT id, email FROM users WHERE email = $1`, [target.email!.toLowerCase()]);
+      const ex = user ? await one(tx, `SELECT role, brand_ids FROM memberships WHERE org_id = $1 AND user_id = $2 FOR UPDATE`, [orgId, user.id]) : null;
+      if (!next && !ex) throw notFound('Member');
+      const existing: MemberAccess | null = ex ? { role: ex.role, brandIds: ex.brand_ids ?? null } : null;
+      const denied = memberChangeDenial({
+        actorId: o.user.userId, actor: { role: me.role, brandIds: me.brand_ids ?? null }, targetId: user?.id ?? null, existing, next,
+      });
+      if (denied) return { denied, targetUserId: user?.id ?? null } as const;
+      if (existing?.role === 'owner' && next?.role !== 'owner') {
+        const others = await one(tx, `SELECT count(*)::int AS n FROM memberships WHERE org_id = $1 AND role = 'owner' AND user_id <> $2`, [orgId, user!.id]);
+        if (others.n === 0) throw invalid('An organization must keep at least one owner');
+      }
+      if (next) {
+        user ??= await one(tx, `INSERT INTO users (email) VALUES ($1) ON CONFLICT (email) DO UPDATE SET email = EXCLUDED.email RETURNING id, email`, [target.email!.toLowerCase()]);
+        await tx.query(`INSERT INTO memberships (org_id, user_id, role, brand_ids) VALUES ($1,$2,$3,$4)
+                        ON CONFLICT (org_id, user_id) DO UPDATE SET role = EXCLUDED.role, brand_ids = EXCLUDED.brand_ids`,
+          [orgId, user!.id, next.role, next.brandIds]);
+      } else {
+        await tx.query(`DELETE FROM memberships WHERE org_id = $1 AND user_id = $2`, [orgId, user!.id]);
+        await tx.query(`DELETE FROM sessions WHERE user_id = $1 AND NOT EXISTS (SELECT 1 FROM memberships WHERE user_id = $1)`, [user!.id]);
+      }
+      await audit(tx, { orgId, actor: o.actor, action, target: `user:${user!.id}`, detail: { before: existing, after: next }, ip: req.ip });
+      return { user: user! } as const;
+    });
+    if ('denied' in out) {
+      await audit(sys.pool, { orgId, actor: o.actor, action: 'member.change_denied', target: out.targetUserId ? `user:${out.targetUserId}` : undefined,
+        detail: { attempted: next ? 'upsert' : 'remove', requested: next, reason: out.denied }, ip: req.ip });
+      throw forbidden(out.denied!);
+    }
+    return out.user;
+  }
+
   route(app, {
     method: 'POST', url: '/v1/orgs/:orgId/members', summary: 'Add or update a member',
-    body: z.object({ email: z.string().email(), role: z.enum(['owner', 'admin', 'marketer', 'analyst', 'viewer']), brandIds: z.array(z.string().uuid()).nullable().optional() }),
+    body: z.object({ email: z.string().email(), role: z.enum(['owner', 'admin', 'marketer', 'analyst', 'viewer']), brandIds: z.array(z.string().uuid()).max(500).nullable().optional() }),
   }, async (req) => {
     const { orgId } = req.params as any;
-    const o = await requireOrg(ctx, req, orgId, 'admin');
     const b = req.parsed.body;
-    if (b.role === 'owner' && o.role !== 'owner') throw forbidden('Only owners can add owners');
-    if (b.brandIds) {
-      const valid = await many(sys.pool, `SELECT id FROM brands WHERE org_id = $1 AND id = ANY($2::uuid[])`, [orgId, b.brandIds]);
-      if (valid.length !== b.brandIds.length) throw invalid('brandIds must belong to this organization');
+    const brandIds = b.brandIds ? [...new Set(b.brandIds)] : null;
+    if (b.role === 'owner' && brandIds) throw invalid('Owners always have access to every brand; omit brandIds');
+    if (brandIds) {
+      const valid = await many(sys.pool, `SELECT id FROM brands WHERE org_id = $1 AND id = ANY($2::uuid[])`, [orgId, brandIds]);
+      if (valid.length !== brandIds.length) throw invalid('brandIds must belong to this organization');
     }
-    return sys.tx(async (tx) => {
-      const u = await one(tx, `INSERT INTO users (email) VALUES ($1) ON CONFLICT (email) DO UPDATE SET email = EXCLUDED.email RETURNING id, email`, [b.email.toLowerCase()]);
-      await tx.query(`INSERT INTO memberships (org_id, user_id, role, brand_ids) VALUES ($1,$2,$3,$4)
-                      ON CONFLICT (org_id, user_id) DO UPDATE SET role = EXCLUDED.role, brand_ids = EXCLUDED.brand_ids`,
-        [orgId, u.id, b.role, b.brandIds ?? null]);
-      await audit(tx, { orgId, actor: o.actor, action: 'member.upserted', target: `user:${u.id}`, detail: { role: b.role, brandIds: b.brandIds ?? null }, ip: req.ip });
-      return { userId: u.id, email: u.email, role: b.role, brandIds: b.brandIds ?? null };
-    });
+    const u = await changeMembership(req, orgId, { email: b.email }, { role: b.role, brandIds });
+    return { userId: u.id, email: u.email, role: b.role, brandIds };
   });
 
   route(app, { method: 'DELETE', url: '/v1/orgs/:orgId/members/:userId', summary: 'Remove a member' }, async (req) => {
     const { orgId, userId } = req.params as any;
-    const o = await requireOrg(ctx, req, orgId, 'admin');
-    const owners = await one(sys.pool, `SELECT count(*)::int AS n FROM memberships WHERE org_id = $1 AND role = 'owner' AND user_id <> $2`, [orgId, userId]);
-    if (owners.n === 0) throw invalid('An organization must keep at least one owner');
-    await sys.query(`DELETE FROM memberships WHERE org_id = $1 AND user_id = $2`, [orgId, userId]);
-    await sys.query(`DELETE FROM sessions WHERE user_id = $1 AND NOT EXISTS (SELECT 1 FROM memberships WHERE user_id = $1)`, [userId]);
-    await audit(sys.pool, { orgId, actor: o.actor, action: 'member.removed', target: `user:${userId}`, ip: req.ip });
+    if (!/^[0-9a-f-]{36}$/i.test(userId)) throw notFound('Member');
+    await changeMembership(req, orgId, { userId }, null);
   });
 
   route(app, { method: 'POST', url: '/v1/orgs/:orgId/brands', summary: 'Create a brand', body: brandBody }, async (req) => {
     const { orgId } = req.params as any;
     const o = await requireOrg(ctx, req, orgId, 'admin');
+    // A new brand widens the organization for every unrestricted member: an org-wide action that a
+    // brand-restricted admin may not take.
+    if (o.restrictedTo) {
+      await audit(sys.pool, { orgId, actor: o.actor, action: 'brand.create_denied', detail: { reason: 'brand_restricted_admin' }, ip: req.ip });
+      throw forbidden('Only owners and admins with access to every brand can create brands');
+    }
     const b = req.parsed.body;
     return sys.tx(async (tx) => {
       const base = slugify(b.name);
@@ -119,6 +163,15 @@ export default async function orgRoutes(app: FastifyInstance, ctx: AppCtx) {
         dailySendLimit: z.number().int().min(1).max(10_000_000).optional(),
         attribution: z.object({ touch: z.enum(['click', 'click_or_human_open']), windowHours: z.number().int().min(1).max(720) }).optional(),
         doubleOptInDefault: z.boolean().optional(),
+        /**
+         * The brand's own storefront hosts (custom domains) beyond the connected Shopify shop,
+         * website and verified sending domains. Browser events may only carry links to these.
+         */
+        storefrontHosts: z.array(z.string().max(253).transform((h, c) => {
+          const host = hostOf(h);
+          if (!host) { c.addIssue({ code: 'custom', message: 'must be a hostname such as shop.example.com' }); return z.NEVER; }
+          return host;
+        })).max(20).optional(),
       }).optional(),
     }),
   }, async (req) => {
@@ -180,12 +233,18 @@ export default async function orgRoutes(app: FastifyInstance, ctx: AppCtx) {
   });
 
   route(app, {
-    method: 'POST', url: '/v1/brands/:brandId/api-keys', summary: 'Create an API key (secret shown once)',
+    method: 'POST', url: '/v1/brands/:brandId/api-keys', summary: 'Create an API key (secret shown once)', config: { idempotency: 'no-store' },
     body: z.object({ name: z.string().min(1).max(100), scopes: z.array(z.enum(SCOPES)).optional(), isAgent: z.boolean().default(false), expiresInDays: z.number().int().min(1).max(730).optional() }),
   }, async (req) => {
     const { brandId } = req.params as any;
     const a = await requireBrand(ctx, req, brandId, 'settings:write');
     const b = req.parsed.body;
+    // An AI agent holding settings:write may mint only further agent keys (attributed and
+    // restricted as agents), never a human-style key that would shed the agent label.
+    if (a.principal.type === 'api_key' && a.principal.isAgent && !b.isAgent) {
+      await audit(sys.pool, { orgId: a.orgId, brandId, actor: a.actor, action: 'api_key.create_denied', detail: { reason: 'agent_non_agent_key' }, ip: req.ip });
+      throw forbidden('An agent key can only create agent keys (isAgent: true)');
+    }
     const scopes: Scope[] = b.scopes ?? (b.isAgent ? AGENT_DEFAULT_SCOPES : []);
     if (scopes.length === 0) throw invalid('Choose at least one scope');
     // A key can never exceed its creator's own permissions.

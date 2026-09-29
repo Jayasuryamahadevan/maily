@@ -125,6 +125,14 @@ describe('RelayClient', () => {
     expect(calls[1]!.url).toContain('cursor=c2');
   });
 
+  it('paginates unpaged collections that return only { data }', async () => {
+    const { c, calls } = client([json(200, { data: [{ id: 's1' }, { id: 's2' }] })]);
+    const ids: string[] = [];
+    for await (const s of c.paginate((q) => c.brand('b1').segments.list(q))) ids.push(s.id);
+    expect(ids).toEqual(['s1', 's2']);
+    expect(calls).toHaveLength(1);
+  });
+
   it('paginate() stops at maxItems and on repeated cursors', async () => {
     let n = 0;
     const out: number[] = [];

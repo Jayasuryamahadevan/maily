@@ -209,7 +209,7 @@ export function layoutFlow(def: FlowDefinition): FlowLayout {
 
 // ---------- summaries ----------
 
-export interface NameCtx { templates?: PickerItem[]; lists?: PickerItem[]; segments?: PickerItem[] }
+export interface NameCtx { templates?: PickerItem[]; lists?: PickerItem[]; segments?: PickerItem[]; topics?: PickerItem[] }
 
 export function durationText(d: Duration | undefined): string {
   if (!d) return '?';
@@ -228,7 +228,8 @@ export function nodeSummary(n: FlowNode, ctx: NameCtx = {}): string {
     case 'send_email': {
       const t = n.templateId ? nameOf(ctx.templates, n.templateId) ?? n.templateId : 'no template';
       const ss = n.smartSendingHours === 0 ? 'smart sending off' : `smart sending ${n.smartSendingHours ?? 16}h`;
-      return `Send “${n.subject || 'Untitled'}” (${t}) · ${ss}`;
+      const topic = n.topicId ? nameOf(ctx.topics, n.topicId) ?? n.topicId : 'default topic';
+      return `Send “${n.subject || 'Untitled'}” (${t}) · ${topic} · ${ss}`;
     }
     case 'update_profile': {
       const keys = Object.keys(n.set).filter(Boolean);

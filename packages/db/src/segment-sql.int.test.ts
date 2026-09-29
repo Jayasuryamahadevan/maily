@@ -7,9 +7,9 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Db, type Tx } from './client.js';
 import { compileSegment } from './segment-sql.js';
 import {
-  LIST_IDS, POPULATION, SEGMENT_CASES, SEGMENT_IDS, resolveIds, type FixtureProfile,
+  LIST_IDS, POPULATION, SEGMENT_CASES, SEGMENT_IDS, resolveIds, toEvalProfile, type FixtureProfile,
 } from '../../core/src/fixtures/segment-cases.js';
-import type { SegmentNode } from '@relay/core';
+import { evaluate, type SegmentNode } from '@relay/core';
 
 const HOST = process.env.RELAY_TEST_PG ?? '127.0.0.1:5433';
 const owner = new Db(`postgres://relay_owner:relay_owner@${HOST}/relay`, 2);
@@ -50,8 +50,12 @@ async function seed(tx: Tx, people: FixtureProfile[]) {
 /** Members of `def` according to SQL, as fixture keys in population order. */
 async function sqlMembers(def: SegmentNode): Promise<string[]> {
   const { sql, params } = compileSegment(resolveIds(def, idMap), 2);
-  const rows = await app.brand(brandId, async (tx) =>
-    (await tx.query(`SELECT p.id FROM profiles p WHERE p.brand_id = $1 AND ${sql}`, [brandId, ...params])).rows);
+  const rows = await app.brand(brandId, async (tx) => {
+    // A non-UTC session (with a 45-minute offset) proves offset-less datetimes are read as UTC, not
+    // in the session TimeZone — the in-memory evaluator has no session.
+    await tx.query(`SET LOCAL TimeZone = 'Pacific/Chatham'`);
+    return (await tx.query(`SELECT p.id FROM profiles p WHERE p.brand_id = $1 AND ${sql}`, [brandId, ...params])).rows;
+  });
   const keys = new Set(rows.map((r) => keyById.get(r.id)));
   return POPULATION.map((p) => p.key).filter((k) => keys.has(k));
 }
@@ -83,7 +87,10 @@ describe('compileSegment ↔ evaluate parity (shared fixtures)', () => {
   for (const c of SEGMENT_CASES) {
     it(c.name, async () => {
       const expected = c.profiles.filter((p) => p.expected).map((p) => p.key);
-      expect(await sqlMembers(c.definition)).toEqual(expected);
+      const inMemory = c.profiles.filter((p) => evaluate(c.definition, toEvalProfile(p), new Date())).map((p) => p.key);
+      const sql = await sqlMembers(c.definition);
+      expect(sql).toEqual(inMemory);
+      expect(sql).toEqual(expected);
     });
   }
 
@@ -118,6 +125,15 @@ describe('compileSegment output', () => {
     expect(sql).toContain('$5');
     expect(sql).toContain('$6');
     expect(sql).not.toContain('$4');
+  });
+
+  it('binds nothing for a comparison that can never match (unparseable target)', () => {
+    const c = compileSegment({ all: [{ type: 'profile', field: 'properties.signup', op: 'gt', value: 'yesterday' }] });
+    expect(c).toEqual({ sql: '(FALSE)', params: [] });
+  });
+
+  it('compiles legacy non-uuid membership ids to constants instead of a failing ::uuid cast', () => {
+    expect(compileSegment({ all: [{ type: 'list', id: 'oops', in: true }, { type: 'segment', id: 'x', in: false }] })).toEqual({ sql: '(FALSE AND TRUE)', params: [] });
   });
 
   it('rejects unknown built-in fields rather than interpolating them', () => {

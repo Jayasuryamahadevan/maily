@@ -1,12 +1,12 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { notFound, RelayError } from '@relay/core';
+import { notFound, forbidden, RelayError } from '@relay/core';
 import {
-  one, many, upsertProfile, getProfile, listProfiles, ingestEvent, unsubscribeProfile, revertMerge, audit, enqueue,
-  type Queryable, type ProfileRow,
+  one, many, upsertProfile, getProfile, listProfiles, ingestEvent, unsubscribeProfile, revertMerge, audit, enqueue, FRESH_CONSENT_METHODS,
+  type Queryable, type ProfileRow, type UpsertResult,
 } from '@relay/db';
 import { route, camel, page } from '../http.js';
-import { requireBrand } from '../auth.js';
+import { requireBrand, type BrandAccess } from '../auth.js';
 import type { AppCtx } from '../context.js';
 
 export async function profileJson(q: Queryable, brandId: string, p: ProfileRow) {
@@ -28,8 +28,40 @@ const profileBody = z.object({
   timezone: z.string().max(64).nullable().optional(),
   country: z.string().max(2).nullable().optional(),
   properties: z.record(z.string(), z.unknown()).optional(),
-  consent: z.object({ state: z.enum(['subscribed', 'unsubscribed']), source: z.string().min(1).max(200), ip: z.string().max(64).optional() }).optional(),
+  consent: z.object({
+    state: z.enum(['subscribed', 'unsubscribed']), source: z.string().min(1).max(200), ip: z.string().max(64).optional(),
+    /**
+     * Documented fresh consent. Required (with deliverability:write) to re-subscribe an address
+     * that unsubscribed: how the person opted in again, when, and a reference to the record.
+     */
+    evidence: z.object({
+      method: z.enum(FRESH_CONSENT_METHODS), capturedAt: z.coerce.date(), reference: z.string().trim().min(3).max(500),
+    }).optional(),
+  }).optional(),
 });
+
+type ProfileBody = z.infer<typeof profileBody>;
+
+/** Maps the route's consent body to the DB input; evidence is honoured only for callers allowed to lift suppressions. */
+function consentInput(a: BrandAccess, c: ProfileBody['consent'], ip: string) {
+  if (!c) return undefined;
+  const { evidence, ...rest } = c;
+  if (evidence && !a.scopes.includes('deliverability:write')) {
+    throw forbidden('Recording fresh consent to lift an unsubscribe requires deliverability:write');
+  }
+  return { ...rest, ip: rest.ip ?? ip, ...(evidence ? { freshConsent: { method: evidence.method, at: evidence.capturedAt, reference: evidence.reference } } : {}) };
+}
+
+async function auditConsent(tx: Queryable, a: BrandAccess, r: UpsertResult, c: ProfileBody['consent'], ip: string) {
+  if (r.clearedSuppression) {
+    await audit(tx, { orgId: a.orgId, brandId: a.brandId, actor: a.actor, action: 'suppression.removed', target: `email:${r.profile.email}`,
+      detail: { reason: 'unsubscribe', via: 'fresh_consent', evidence: r.clearedSuppression.freshConsent, profileId: r.profile.id }, ip });
+  }
+  if (r.consentChanged) {
+    await audit(tx, { orgId: a.orgId, brandId: a.brandId, actor: a.actor, action: `profile.consent.${c!.state}`, target: `profile:${r.profile.id}`,
+      detail: { source: c!.source, ...(c!.evidence ? { evidence: c!.evidence } : {}) }, ip });
+  }
+}
 
 const eventBody = z.object({
   profile: z.object({ id: z.string().uuid().optional(), email: z.string().email().optional(), externalId: z.string().max(255).optional() })
@@ -154,8 +186,8 @@ export default async function profileRoutes(app: FastifyInstance, ctx: AppCtx) {
     const a = await requireBrand(ctx, req, brandId, 'profiles:write');
     return db.brand(brandId, async (tx) => {
       const b = req.parsed.body;
-      const r = await upsertProfile(tx, brandId, { ...b, consent: b.consent ? { ...b.consent, ip: b.consent.ip ?? req.ip } : undefined });
-      if (r.consentChanged) await audit(tx, { orgId: a.orgId, brandId, actor: a.actor, action: `profile.consent.${b.consent!.state}`, target: `profile:${r.profile.id}`, detail: { source: b.consent!.source } });
+      const r = await upsertProfile(tx, brandId, { ...b, consent: consentInput(a, b.consent, req.ip) });
+      await auditConsent(tx, a, r, b.consent, req.ip);
       return { ...(await profileJson(tx, brandId, r.profile)), created: r.created, mergedProfileId: r.mergedProfileId ?? null };
     });
   });
@@ -178,8 +210,8 @@ export default async function profileRoutes(app: FastifyInstance, ctx: AppCtx) {
       if (!p) throw notFound('Profile');
       const b = req.parsed.body;
       const r = await upsertProfile(tx, brandId, { ...b, email: b.email ?? p.email, externalId: b.externalId ?? p.external_id,
-        consent: b.consent ? { ...b.consent, ip: b.consent.ip ?? req.ip } : undefined });
-      if (r.consentChanged) await audit(tx, { orgId: a.orgId, brandId, actor: a.actor, action: `profile.consent.${b.consent!.state}`, target: `profile:${r.profile.id}` });
+        consent: consentInput(a, b.consent, req.ip) });
+      await auditConsent(tx, a, r, b.consent, req.ip);
       return profileJson(tx, brandId, r.profile);
     });
   });
@@ -189,11 +221,15 @@ export default async function profileRoutes(app: FastifyInstance, ctx: AppCtx) {
     const a = await requireBrand(ctx, req, brandId, 'data:erase');
     const p = await db.brand(brandId, (tx) => getProfile(tx, brandId, id));
     if (!p) throw notFound('Profile');
-    // Erasure runs in the worker (it needs the owner-level append-only override), tracked as a privacy request.
-    const pr = await one(ctx.sys.pool, `INSERT INTO privacy_requests (brand_id, kind, subject, source) VALUES ($1,'erase',$2,'api') RETURNING id, due_at`,
-      [brandId, JSON.stringify({ customer: { email: p.email, id: p.external_id?.replace(/^shopify:/, '') ?? null }, profileId: p.id })]);
-    await enqueue(ctx.sys.pool, 'privacy.request', { requestId: pr.id }, { brandId });
-    await audit(ctx.sys.pool, { orgId: a.orgId, brandId, actor: a.actor, action: 'profile.erasure_requested', target: `profile:${id}`, ip: req.ip });
+    // Erasure runs in the worker (it needs the owner-level append-only override), tracked as a privacy
+    // request. Request, job and audit commit together: no request without its job, or vice versa.
+    const pr = await ctx.sys.tx(async (tx) => {
+      const row = await one(tx, `INSERT INTO privacy_requests (brand_id, kind, subject, source) VALUES ($1,'erase',$2,'api') RETURNING id, due_at`,
+        [brandId, JSON.stringify({ customer: { email: p.email, id: p.external_id?.replace(/^shopify:/, '') ?? null }, profileId: p.id })]);
+      await enqueue(tx, 'privacy.request', { requestId: row.id }, { brandId });
+      await audit(tx, { orgId: a.orgId, brandId, actor: a.actor, action: 'profile.erasure_requested', target: `profile:${id}`, detail: { privacyRequestId: row.id }, ip: req.ip });
+      return row;
+    });
     return { privacyRequestId: pr.id, status: 'pending' };
   });
 

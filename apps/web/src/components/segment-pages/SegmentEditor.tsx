@@ -9,16 +9,18 @@ import { Alert, ErrorBanner, LiveRegion, Skeleton, SkeletonRows } from '@/compon
 import { TextField } from '@/components/ui/Field';
 import { Badge, StatusBadge } from '@/components/ui/Status';
 import { Unavailable } from '@/components/ui/Tooltip';
-import { api, bp, errorMessage } from '@/lib/api';
+import { api, ApiError, bp, errorMessage } from '@/lib/api';
 import { useBrand } from '@/lib/brand';
 import { fmtDateTime, fmtInt, fmtMs, fmtRelative } from '@/lib/format';
 import { useApi, useDebounced, useMutation } from '@/lib/hooks';
 import { useLists, useSegments } from '@/lib/lookups';
 import type { ListResponse, Profile, Segment, SegmentGroup, SegmentPreview } from '@/lib/types';
+import { useConfirm } from '@/components/ui/ConfirmDialog';
 
 const profileName = (p: Profile) => [p.firstName, p.lastName].filter(Boolean).join(' ') || '—';
 
 export function SegmentEditor({ segmentId }: { segmentId?: string }) {
+  const { ask, dialog } = useConfirm();
   const { brandId } = useBrand();
   const router = useRouter();
   const base = `/b/${brandId}/segments`;
@@ -88,16 +90,27 @@ export function SegmentEditor({ segmentId }: { segmentId?: string }) {
 
   return (
     <>
+      {dialog}
       <PageHeader
         breadcrumbs={<Link href={base}>Segments</Link>}
         title={segmentId ? name || 'Segment' : 'New segment'}
         actions={<>
-          {segmentId && <Button variant="danger" loading={del.pending} onClick={() => { if (confirm(`Delete segment “${name}”? Campaigns and flows that use it will stop matching.`)) void del.run(); }}>Delete</Button>}
+          {segmentId && <Button variant="danger" loading={del.pending} onClick={() => ask({ title: `Delete segment “${name}”?`, body: 'Campaigns and flows that use it will stop matching.', tone: 'danger', confirmLabel: 'Delete segment' }, () => void del.run())}>Delete</Button>}
           <Button variant="primary" onClick={onSave} loading={save.pending} disabled={!!nameError}>{segmentId ? 'Save changes' : 'Create segment'}</Button>
         </>}
       />
       <div className="stack">
-        <ErrorBanner error={save.error} title="Could not save" />
+        {(() => {
+          // A definition change to a segment that live flows depend on needs flows:activate; the API lists those flows.
+          const d = save.errorObj instanceof ApiError && save.errorObj.status === 403 ? (save.errorObj.details as { flows?: { id: string; name: string }[] } | undefined) : undefined;
+          if (!d?.flows?.length) return <ErrorBanner error={save.error} title="Could not save" />;
+          return (
+            <Alert tone="danger" title="Live flows use this segment">
+              Changing its definition changes who those flows reach, so it needs approval-level permission (flows:activate). Ask a marketer, admin or owner, or save a copy as a new segment.
+              <ul className="list-disc mt-2">{d.flows.map((f) => <li key={f.id}><Link href={`/b/${brandId}/flows/${f.id}`}>{f.name}</Link></li>)}</ul>
+            </Alert>
+          );
+        })()}
         <ErrorBanner error={del.error} title="Could not delete" />
         <LiveRegion>{saved ?? (dirty && segmentId ? 'Unsaved changes' : '')}</LiveRegion>
 

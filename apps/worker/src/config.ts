@@ -1,3 +1,5 @@
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 /** Worker configuration from environment. Fails fast on missing required secrets. */
 const req = (k: string): string => {
   const v = process.env[k];
@@ -41,7 +43,9 @@ export function loadConfig() {
       apiSecret: process.env.SHOPIFY_API_SECRET ?? '',
       apiVersion: process.env.SHOPIFY_API_VERSION ?? '2026-07',
     },
-    exportDir: process.env.EXPORT_DIR ?? './data/exports',
+    // Relative paths resolve against the repo root: API and worker run from different package dirs
+    // under `pnpm dev`, and must agree on where export files live.
+    exportDir: resolve(fileURLToPath(new URL('../../../', import.meta.url)), process.env.EXPORT_DIR ?? 'data/exports'),
     // Hard quotas are independent of warm-up and the provider's own quotas. Operators must set
     // these explicitly for production; safe defaults keep local development from becoming open-ended.
     platformDailySendLimit: boundedInt('RELAY_PLATFORM_DAILY_SEND_LIMIT', 100_000, 1, 100_000_000),

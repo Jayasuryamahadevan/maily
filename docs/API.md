@@ -10,17 +10,17 @@ Machine-readable spec: `GET /openapi.json`.
   - Browser: `relay_session` cookie (HttpOnly, SameSite=Lax). Every mutating request must send header `x-relay-csrf: <csrfToken>` (from `/v1/auth/whoami` or `/v1/auth/verify`).
   - Server/agent: `Authorization: Bearer rk_live_<id>_<secret>`. A key is bound to one brand and a scope list.
 - **Tenancy:** brand-scoped routes are `/v1/brands/:brandId/...`. A principal may only reach brands it's a member of (or the key's brand).
-- **Idempotency:** any POST may send `Idempotency-Key: <uuid>`. A replay returns the first response; the same key with a different body → 409.
+- **Idempotency:** any authenticated POST may send `Idempotency-Key` (8–255 chars of `[A-Za-z0-9_-]`, e.g. a UUID). A replay returns the first response with header `Idempotent-Replayed: true`; the same key with a different body, or while the first request is still running, → 409. Successful responses and deterministic validation errors (400/422) are replayed; authorization, conflict, rate-limit, and 5xx responses release the key so the client can retry. Keys are per principal and kept 2 days.
 - **Errors:** `{ "error": { "code": "invalid_request" | "not_found" | "forbidden" | "conflict" | "unauthorized" | "rate_limited" | "blocked", "message": "...", "details"?: any } }`
 - **Lists:** `{ "data": [...], "nextCursor": string | null }`, with query `?limit=50&cursor=...`.
 - **Timestamps:** ISO-8601 UTC strings.
-- **Rate limits:** 600 requests/min per principal by default; public endpoints are limited per IP. A response includes `RateLimit-Limit`, `RateLimit-Remaining`, and `RateLimit-Reset`; a `429` also includes `Retry-After`. Stricter routes document their own cap.
+- **Rate limits:** 600 requests/min per principal by default. Each IP may make 30 failed bearer authentications per 5 minutes; after that, unknown or malformed keys get `429` (valid keys still work); public endpoints are limited per IP. A response includes `RateLimit-Limit`, `RateLimit-Remaining`, and `RateLimit-Reset`; a `429` also includes `Retry-After`. Stricter routes document their own cap.
 
 ## Auth
 
 | Method | Path | Body | Result |
 |---|---|---|---|
-| POST | `/v1/auth/login` | `{ email }` | `202 { sent: true }` (magic link by email; dev: link logged by the API and sent to Mailpit) |
+| POST | `/v1/auth/login` | `{ email }` | `202 { sent: true }` (magic link by email; in local development it is delivered to Mailpit). Besides the per-IP limit, each address receives at most 5 links per 15 minutes and 20 per day; over that limit the response is the same `202` but nothing is sent (no account enumeration). |
 | POST | `/v1/auth/verify` | `{ token }` | `{ user, csrfToken, mfaRequired }` + cookie |
 | POST | `/v1/auth/logout` | – | `{ ok: true }` |
 | GET | `/v1/auth/whoami` | – | `Whoami` |
@@ -28,8 +28,9 @@ Machine-readable spec: `GET /openapi.json`.
 | POST | `/v1/auth/passkeys/register/verify` | `{ response, name? }` | `{ ok: true }` |
 | POST | `/v1/auth/passkeys/login/options` | `{ email? }` | WebAuthn request options + `challengeId` |
 | POST | `/v1/auth/passkeys/login/verify` | `{ challengeId, response }` | `{ user, csrfToken }` + cookie |
-| POST | `/v1/auth/mfa/totp/setup` | – | `{ otpauthUrl, secret }` |
+| POST | `/v1/auth/mfa/totp/setup` | `{ currentCode? }` | `{ otpauthUrl, secret }`. When TOTP is already enabled, `currentCode` is required (403 `mfa_code_required` otherwise). The new secret stays pending, and the existing factor keeps protecting the account until `/enable` confirms it. |
 | POST | `/v1/auth/mfa/totp/enable` | `{ code }` | `{ ok: true }` |
+| POST | `/v1/auth/mfa/totp/disable` | `{ code }` | `{ ok: true }`: requires a current code; audited |
 | POST | `/v1/auth/mfa/totp/verify` | `{ code }` | `{ ok: true }` (marks the session MFA-passed) |
 
 ```ts
@@ -51,17 +52,23 @@ type SendStatus = 'active' | 'warming' | 'throttled' | 'paused' | 'under_review'
 |---|---|---|
 | POST | `/v1/orgs` | `{ name, kind }` → `Org`. Creator becomes owner. |
 | GET | `/v1/orgs/:orgId/members` | `{ data: Member[] }` |
-| POST | `/v1/orgs/:orgId/members` | `{ email, role, brandIds?: string[] \| null }` (null = all brands) |
-| DELETE | `/v1/orgs/:orgId/members/:userId` | |
-| POST | `/v1/orgs/:orgId/brands` | `{ name, timezone?, currency?, postalAddress?, defaultFromName?, defaultFromEmail?, replyTo? }` → `Brand` |
+| POST | `/v1/orgs/:orgId/members` | `{ email, role, brandIds?: string[] \| null }` (null = all brands). See the member rules below. |
+| DELETE | `/v1/orgs/:orgId/members/:userId` | same rules |
+| POST | `/v1/orgs/:orgId/brands` | owner or unrestricted admin only. Body: `{ name, timezone?, currency?, postalAddress?, defaultFromName?, defaultFromEmail?, replyTo? }` → `Brand` |
 | GET | `/v1/orgs/:orgId/portfolio?days=30` | `{ data: PortfolioRow[] }`: agency cross-client view |
 | GET | `/v1/orgs/:orgId/billing` | per-brand usage + forecast |
 | GET | `/v1/brands/:brandId` | `Brand` |
 | PATCH | `/v1/brands/:brandId` | partial `Brand` (settings too) |
 | POST | `/v1/brands/:brandId/review/request` | `{ website, businessDescription, listSources, expectedMonthlyVolume }` |
 | POST | `/v1/admin/brands/:brandId/review` | staff only: `{ status: 'approved' \| 'rejected', notes }` |
-| GET/POST | `/v1/brands/:brandId/api-keys` | POST `{ name, scopes, isAgent, expiresInDays? }` → `{ key: ApiKey, secret }` (secret shown once) |
+| GET/POST | `/v1/brands/:brandId/api-keys` | POST `{ name, scopes, isAgent, expiresInDays? }` → `{ key: ApiKey, secret }` (secret shown once). Scopes can never exceed the creator's. An agent key can only create agent keys. |
 | DELETE | `/v1/brands/:brandId/api-keys/:keyId` | revoke |
+
+**Member rules** (enforced under a lock on the org row; every change and refusal is audited):
+- Member management needs `admin` or `owner`. An admin restricted to some brands (`brandIds` set) may only grant brands it holds, may never grant all brands (`null`), and may not edit or remove members whose access goes beyond its own brands.
+- Nobody can raise their own role or widen their own brand access.
+- Only owners can add, change, or remove owners. Owners always have all brands, so sending `brandIds` for an owner returns 422.
+- An organization always keeps at least one owner.
 
 ```ts
 type Brand = { id; orgId; name; slug; timezone; currency; postalAddress; defaultFromName; defaultFromEmail; replyTo;
@@ -69,7 +76,9 @@ type Brand = { id; orgId; name; slug; timezone; currency; postalAddress; default
   settings: { quietHours: [number, number] | null; smartSendingHours: number;
               dailySendLimit?: number; // hard tenant ceiling; cannot exceed operator-configured maximum
               attribution: { touch: 'click' | 'click_or_human_open'; windowHours: number };
-              doubleOptInDefault: boolean } ; createdAt };
+              doubleOptInDefault: boolean;
+              storefrontHosts?: string[] // extra hostnames whose links browser events (/v1/track) may carry
+            } ; createdAt };
 type PortfolioRow = { brand: { id; name; slug; sendStatus; reviewStatus };
   sent: number; deliveredRate: number | null; hardBounceRate: number | null; complaintRate: number | null;
   humanClickRate: number | null; botClickShare: number | null; attributedRevenue: number; currency: string;
@@ -81,17 +90,17 @@ type PortfolioRow = { brand: { id; name; slug; sendStatus; reviewStatus };
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/v1/brands/:b/profiles?q=&limit=&cursor=` | search by email/name/external id |
-| POST | `/v1/brands/:b/profiles` | upsert by `email` or `externalId`: `{ email?, externalId?, phone?, firstName?, lastName?, timezone?, country?, properties?, consent?: { state: 'subscribed' \| 'unsubscribed', source: string, ip?: string } }` |
+| POST | `/v1/brands/:b/profiles` | upsert by `email` or `externalId`: `{ email?, externalId?, phone?, firstName?, lastName?, timezone?, country?, properties?, consent?: { state: 'subscribed' \| 'unsubscribed', source: string, ip?: string, evidence?: { method: 'double_opt_in' \| 'form_confirmation' \| 'preference_center' \| 'checkout_opt_in', capturedAt, reference } } }`. Re-subscribing an address that unsubscribed needs `evidence` (and the `deliverability:write` scope) with `capturedAt` after the unsubscribe. Otherwise the response is 422 `fresh_consent_required`, and the unsubscribe suppression stays. A complaint or erasure can never be lifted. |
 | GET | `/v1/brands/:b/profiles/:id` | `Profile` (+ lists, segments, suppression) |
 | PATCH | `/v1/brands/:b/profiles/:id` | partial |
-| DELETE | `/v1/brands/:b/profiles/:id` | GDPR erasure (scope `data:erase`); keeps a suppression entry |
+| DELETE | `/v1/brands/:b/profiles/:id` | GDPR erasure (scope `data:erase`); keeps a suppression entry. The privacy request, its job, and the audit record are written in one transaction. A privacy request's `result` always includes `brandId` and `processed`. |
 | GET | `/v1/brands/:b/profiles/:id/timeline?limit=` | events + messages, newest first |
 | GET | `/v1/brands/:b/profiles/:id/explain` | **why** view: recent message decisions (all checks), flow runs and their step traces, flow entry rejections |
 | POST | `/v1/brands/:b/profiles/:id/unsubscribe` | |
 | POST | `/v1/brands/:b/profile-merges/:mergeId/revert` | undo a merge |
 | POST | `/v1/brands/:b/events` | `{ profile: { email? , externalId?, id? }, metric, properties?, value?, occurredAt?, idempotencyKey? }` → `{ eventId, profileId, duplicate }` |
 | POST | `/v1/brands/:b/events/batch` | `{ events: [...] }` (≤ 1000) |
-| POST | `/v1/track` | public, browser: `{ pk, metric, email?, anonymousId?, properties?, occurredAt? }` (rate-limited; cannot change consent) |
+| POST | `/v1/track` | public, browser, CORS `*` without credentials; accepts `application/json` or `text/plain` (for `sendBeacon`): `{ pk, metric, email?, anonymousId?, properties?, occurredAt? }`. 120/min per IP; cannot change consent or create a profile; Relay lifecycle metrics and order/revenue metrics (`Placed Order`, `Ordered Product`, `Refunded Order`, `Fulfilled Order`) are rejected; ≤ 50 properties / 8 KB; `occurredAt` ≤ 7 days old. **Links:** a URL-like property value (or any value under a key ending in `url`/`uri`/`href`/`link`) is kept only if it is a same-site path or an http(s) URL on one of the brand's hosts (connected Shopify shop domains, verified sending domains, the review website, `settings.storefrontHosts`). Anything else is dropped, listed in the stored event's `$stripped_urls`, and returned as `strippedProperties`. Client keys starting with `$` are dropped. Events without `email` → `202 { accepted: false, reason: 'no_identity' }`; an unknown or complained/erased address → `202 { accepted: false, reason: 'unknown_profile' }` (neither is stored). |
 
 ```ts
 type Profile = { id; email; phone; externalId; firstName; lastName; timezone; country; properties: Record<string, unknown>;
@@ -111,13 +120,13 @@ type Profile = { id; email; phone; externalId; firstName; lastName; timezone; co
 | PUT | `/v1/brands/:b/profile-imports/:id/file` | Upload raw `text/csv` to the staged import. Maximum 20 MiB, 100,000 rows, and 64 columns. The accepted header set is `email`, `external_id`, `phone`, `first_name`, `last_name`, `timezone`, `country`, and `property.<name>`. Queues off-request processing. |
 | GET | `/v1/brands/:b/profile-imports/:id` | Safe progress/status only; never returns the CSV source. |
 | GET/POST | `/v1/brands/:b/segments` | POST `{ name, definition: SegmentGroup }` |
-| GET/PATCH/DELETE | `/v1/brands/:b/segments/:id` | segment includes `memberCount, evalStatus, lastFullEvalAt, lastEvalMs, timeRelative` |
+| GET/PATCH/DELETE | `/v1/brands/:b/segments/:id` | segment includes `memberCount, evalStatus, lastFullEvalAt, lastEvalMs, timeRelative`. Changing the definition of a segment that a live or paused flow uses (directly, through nested segments, or in any flow version) also needs `flows:activate`; the 403 lists those flows. A rename needs only `segments:write`. DELETE refuses a segment that any flow uses. |
 | POST | `/v1/brands/:b/segments/preview` | `{ definition }` → `{ count, sample: Profile[] (≤10), ms }` |
 | GET | `/v1/brands/:b/segments/:id/members?limit=&cursor=` | |
 
-`SegmentGroup` is defined in `packages/core/src/segment.ts`.
+`SegmentGroup` is defined in `packages/core/src/segment.ts`. List and segment membership ids must be UUIDs (422 otherwise). Value grammar, identical in the in-memory and SQL evaluators: dates are ISO-8601 only, and a value without an offset is treated as UTC. Numbers use a strict decimal form (`NaN`, `Infinity`, hex and overflow never match). Objects and arrays satisfy `exists` but never compare. A segment whose evaluation fails is marked `evalStatus: 'error'` without blocking other segments.
 
-An import defaults to `never_subscribed`; it cannot create marketable contacts unless an authorized caller explicitly records a consent-source attestation. Direct CSV subscription into a double-opt-in list is rejected. The raw source is cleared when processing completes, the CSV is malformed, or its retry budget is exhausted. `ProfileImport` includes `status`, row counters, `error`, and at most the first 100 row errors.
+An import row that would re-subscribe an address with an `unsubscribe` suppression is skipped and reported as a row error, because a CSV attestation is not fresh consent. An import defaults to `never_subscribed`; it cannot create marketable contacts unless an authorized caller explicitly records a consent-source attestation. Direct CSV subscription into a double-opt-in list is rejected. The raw source is cleared when processing completes, the CSV is malformed, or its retry budget is exhausted. `ProfileImport` includes `status`, row counters, `error`, and at most the first 100 row errors.
 
 ## Templates
 
@@ -134,13 +143,13 @@ Template language: MJML or HTML with **Liquid** tags. Variables: `profile.*` (e.
 
 | Method | Path | Notes |
 |---|---|---|
-| GET/POST | `/v1/brands/:b/campaigns` | POST `{ name, templateId, subject, preheader?, fromName?, fromEmail?, audience: { include: AudienceRef[], exclude: AudienceRef[] }, smartSendingHours?, holdoutPercent? }` |
+| GET/POST | `/v1/brands/:b/campaigns` | POST `{ name, templateId, topicId?, subject, preheader?, fromName?, fromEmail?, audience: { include: AudienceRef[], exclude: AudienceRef[] }, smartSendingHours?, holdoutPercent? }`. `topicId` defaults to the brand’s Marketing emails topic. |
 | GET/PATCH/DELETE | `/v1/brands/:b/campaigns/:id` | only in `draft` |
 | POST | `/v1/brands/:b/campaigns/:id/preflight` | → `{ audienceSize, suppressed, notSubscribed, estimatedSends, blocking: string[], warnings: string[], checks: Check[] }` |
 | POST | `/v1/brands/:b/campaigns/:id/test-send` | `{ emails: string[] }` (≤ 5; only org members' addresses or verified test list) |
 | POST | `/v1/brands/:b/campaigns/:id/schedule` | `{ sendAt?: string }`. Without `campaigns:send` scope → `pending_approval` |
 | POST | `/v1/brands/:b/campaigns/:id/approve` | human with `campaigns:send`; → `scheduled` |
-| POST | `/v1/brands/:b/campaigns/:id/pause` / `resume` / `cancel` | |
+| POST | `/v1/brands/:b/campaigns/:id/pause` / `resume` / `cancel` | `pause` needs `campaigns:write` (a safety action agents may take); `resume` and `cancel` need `campaigns:send`. Pause and cancel take effect before the next message. |
 | GET | `/v1/brands/:b/campaigns/:id/report` | `CampaignReport` |
 
 ```ts
@@ -155,18 +164,19 @@ type CampaignReport = { recipients; sent; skipped: Record<SkipReason, number>; d
 | Method | Path | Notes |
 |---|---|---|
 | GET/POST | `/v1/brands/:b/flows` | POST `{ name, definition: FlowDefinition }` |
-| GET/PATCH/DELETE | `/v1/brands/:b/flows/:id` | PATCH on a live flow creates a new version; existing runs finish on their version |
+| GET/PATCH/DELETE | `/v1/brands/:b/flows/:id` | PATCH on a live or paused flow needs `flows:activate`, creates a new version, and pins the latest template versions at that moment; existing runs finish on their version. GET includes `templateContent: { flowVersion, pinned, stale, nodes: { nodeId, templateId, pinnedVersion, latestVersion, stale }[] }` |
 | POST | `/v1/brands/:b/flows/validate` | `{ definition }` → `{ valid, errors }` |
-| POST | `/v1/brands/:b/flows/:id/activate` / `pause` | activate needs `flows:activate` |
+| POST | `/v1/brands/:b/flows/:id/activate` / `pause` | activate or resume needs `flows:activate`; pause needs `flows:write`. Activating pins each send node to the template version current at that moment. |
+| POST | `/v1/brands/:b/flows/:id/refresh-content` | `flows:activate`; live or paused flows only (422 otherwise). If any pinned template is stale, creates a new flow version pinned to the latest templates; runs in progress keep their content. Audited as `flow.content_refreshed`. Returns the flow plus `{ refreshed, changes: { nodeId, from, to }[], templateContent }` |
 | POST | `/v1/brands/:b/flows/:id/simulate` | `{ profileId, triggerEvent? }` → dry-run trace, no sends |
 | GET | `/v1/brands/:b/flows/:id/runs?profileId=&status=` | |
 | GET | `/v1/brands/:b/flow-runs/:runId` | run + step trace + messages |
 | GET | `/v1/brands/:b/flows/:id/report?days=` | per-node sends/skips (by reason)/clicks/revenue + holdout lift |
 | GET | `/v1/brands/:b/flows/:id/export` | portable JSON `{ relayFlow: 1, name, definition, templates: [...] }` |
 | POST | `/v1/brands/:b/flows/import` | the export format → new draft flow (+ templates) |
-| GET | `/v1/brands/:b/flow-library` | built-in templates: welcome series, abandoned cart, browse abandonment, post-purchase, win-back, sunset |
+| GET | `/v1/brands/:b/flow-library` | built-in templates: welcome series, abandoned cart, browse abandonment, post-purchase, win-back, sunset. Each item is in the export format (POST it to `/flows/import`) plus `requires` notes |
 
-`FlowDefinition` is defined in `packages/core/src/flow.ts`.
+`FlowDefinition` is defined in `packages/core/src/flow.ts`. **Template pinning:** live flows send the template versions pinned on their flow version, so editing a template (`templates:write`) does not change live mail until someone with `flows:activate` adopts it via `refresh-content`, re-activation, or a new version. A `send_email` node may include an optional `topicId`; when omitted, Relay assigns the brand’s active default marketing topic. Recipient topic choices are checked at send time and appear in the decision evidence.
 
 ## Deliverability & compliance
 
@@ -175,9 +185,13 @@ type CampaignReport = { recipients; sent; skipped: Record<SkipReason, number>; d
 | GET | `/v1/brands/:b/deliverability?days=30` | `{ sendStatus, sendStatusReason, breaker: BreakerVerdict, warmup: { day, dailyCap, sentToday } \| null, daily: DeliverabilityDay[], byProvider: {...}, enforcement: EnforcementAction[] }` |
 | POST | `/v1/brands/:b/deliverability/resume` | admin: `{ reason }` (human override, audited) |
 | GET/POST | `/v1/brands/:b/domains` | POST `{ domain }` → domain + `dnsRecords: { type, host, value, purpose }[]` |
-| POST | `/v1/brands/:b/domains/:id/verify` | runs DNS checks → `{ status, checks }` |
+| POST | `/v1/brands/:b/domains/:id/verify` | runs DNS checks → `{ status, checks }` (30/hour) |
+| DELETE | `/v1/brands/:b/domains/:id` | remove a sending domain |
 | GET/POST | `/v1/brands/:b/suppressions` | POST `{ email, reason: 'manual' }` |
 | DELETE | `/v1/brands/:b/suppressions/:email` | only `manual`; unsubscribe/complaint removal needs fresh consent |
+| GET | `/v1/brands/:b/subscription-topics` | Active/archived recipient preference topics (campaign-read access) |
+| POST | `/v1/brands/:b/subscription-topics` | admin/owner: `{ name, description?, defaultSubscribed? }` |
+| PATCH | `/v1/brands/:b/subscription-topics/:id` | admin/owner: rename, change default, or archive an unused topic |
 
 ## Forms (public signup with bot defense)
 
@@ -188,7 +202,8 @@ type CampaignReport = { recipients; sent; skipped: Record<SkipReason, number>; d
 | GET | `/v1/forms/:id/embed.js` | public embeddable script |
 | GET | `/v1/forms/:id/token` | public: `{ token }` (signed issue time; submit must be ≥ 3 s later and ≤ 2 h) |
 | POST | `/v1/forms/:id/submit` | public: `{ email, token, website: '' (honeypot), fields? }` |
-| GET | `/v1/confirm/:token` | double opt-in confirmation page |
+| GET | `/v1/confirm/:token` | double opt-in page with a "Yes, subscribe me" button |
+| POST | `/v1/confirm/:token` | confirms the subscription. Confirmation is a POST, never a GET, so corporate link scanners that open every URL cannot manufacture consent |
 
 ## Reports, billing, exports, audit
 
@@ -198,7 +213,8 @@ type CampaignReport = { recipients; sent; skipped: Record<SkipReason, number>; d
 | GET | `/v1/brands/:b/reports/attribution?days=30` | revenue under several models side by side (human-click 1d/3d/5d, click-or-human-open 5d, raw-open 5d as "industry default" comparison) + Shopify order truth |
 | GET | `/v1/brands/:b/billing/usage` | `{ period, messagedProfiles, forecast }` |
 | POST | `/v1/brands/:b/exports` | `{ kind: 'profiles' \| 'messages' \| 'events' \| 'full' }` → `Export` |
-| GET | `/v1/brands/:b/exports/:id` / `/download` | |
+| GET | `/v1/brands/:b/exports` | recent exports for the brand |
+| GET | `/v1/brands/:b/exports/:id` / `/download` | status `pending \| running \| ready \| failed`; download streams CSV / NDJSON as an attachment. At most 3 pending exports per brand (429 `too_many_exports`) |
 | GET | `/v1/brands/:b/audit?limit=&cursor=` | |
 
 ## Integrations
@@ -207,9 +223,11 @@ type CampaignReport = { recipients; sent; skipped: Record<SkipReason, number>; d
 |---|---|---|
 | GET | `/v1/brands/:b/integrations` | |
 | GET | `/v1/integrations/shopify/install?brandId=&shop=` | redirects to Shopify OAuth |
-| GET | `/v1/integrations/shopify/callback` | OAuth callback |
-| POST | `/webhooks/shopify` | HMAC-verified; includes mandatory compliance topics |
-| POST | `/webhooks/ses` | SNS-signed SES feedback (bounces, complaints, deliveries) |
+| GET | `/v1/integrations/shopify/callback` | OAuth callback; redirects to `/b/:brandId/integrations?connected=shopify` or `?error=<code>` |
+| DELETE | `/v1/brands/:b/integrations/shopify` | disconnect (clears the token; webhooks for the shop are then ignored) |
+| POST | `/v1/brands/:b/integrations/shopify/backfill` | re-run the historical backfill (202) |
+| POST | `/webhooks/shopify` | HMAC-verified; includes mandatory compliance topics. `X-Shopify-Triggered-At` is required and must be within 72 h (5 min future skew), otherwise 400 `stale_webhook`. A shop domain in the signed body must match the header. Replays are deduplicated both by webhook id and by topic plus a hash of the signed body. Compliance requests (`customers/redact` etc.) create one privacy request for each brand that ever held the shop. |
+| POST | `/webhooks/ses` | SNS-signed SES feedback (bounces, complaints, deliveries). Only topics listed in `SES_SNS_TOPIC_ARNS` are accepted (required in production); `SubscriptionConfirmation` is confirmed automatically for an allowed topic. Messages older than 2 h or more than 5 min in the future are rejected (`stale_message`). |
 
 ## Public tracking (no auth, signed tokens)
 
@@ -219,6 +237,13 @@ type CampaignReport = { recipients; sent; skipped: Record<SkipReason, number>; d
 | GET | `/t/c/:token`: click redirect (bot-classified) |
 | GET | `/u/:token`: unsubscribe/preferences page |
 | POST | `/u/:token`: RFC 8058 one-click unsubscribe (`List-Unsubscribe=One-Click`) |
+| GET/POST | `/p/:token`: signed recipient preference centre; GET is display-only and POST updates topic choices (token-authorized, so no CSRF header is needed) |
+
+- The GET unsubscribe page never unsubscribes by itself (scanners prefetch links); it shows a one-button form. Any POST with a valid token unsubscribes and suppresses immediately and idempotently, with or without cookies.
+- Topic preferences are checked immediately before a marketing provider hand-off. A topic opt-out records `topic_unsubscribed`; it never overrides a global unsubscribe, complaint, bounce, erasure, or manual suppression.
+- The open pixel always returns a GIF; an invalid click token returns 404 and never redirects. Clicks redirect only to the `http(s)` URL signed into the token.
+- Opens and clicks are classified at ingest (Apple MPP, security scanners, honeypot links, sub-second bursts) and excluded from engagement and attribution by default.
+- Webhook bodies are verified against the exact raw bytes before anything is stored; stored rows are processed by the worker, and redeliveries are no-ops.
 
 ## System
 

@@ -84,7 +84,8 @@ Each tool is registered only if the key has **all** the scopes it needs.
 | `list_campaigns`, `campaign_preflight`, `campaign_report` | `campaigns:read` | read |
 | `create_campaign_draft` | `campaigns:write` | draft |
 | `request_campaign_send` | `campaigns:write` | **submits for sending** (see below) |
-| `list_flows`, `get_flow`, `validate_flow`, `flow_report`, `flow_library` | `flows:read` | read |
+| `list_flows`, `get_flow`, `validate_flow`, `flow_library` | `flows:read` | read |
+| `flow_report` | `flows:read` + `reports:read` | read |
 | `simulate_flow` | `flows:read` + `profiles:read` | dry run, no sends |
 | `create_flow_draft` | `flows:write` | draft; never live |
 | `deliverability_status` | `deliverability:read` | read |
@@ -105,7 +106,7 @@ and include `nextCursor`. Errors come back as `isError` with the API's `code` an
 - **Humans approve sends.** `request_campaign_send` first re-runs preflight and refuses if anything is blocking. It then calls `POST /campaigns/:id/schedule`:
   - Without `campaigns:send` (the agent default), the campaign becomes `pending_approval` and nothing is sent until a human approves it in the UI.
   - Granting `campaigns:send` to an agent key is an explicit human decision to allow unattended sends.
-- **Things no tool can do**, whatever the key's scopes:
+- **Things no tool can do**, whatever the key's scopes (the API also requires `campaigns:send`, which agent keys lack by default, to approve, resume or cancel a campaign; pausing needs only `campaigns:write`):
   - activate a flow
   - approve, resume or cancel a campaign
   - erase or unsubscribe a profile

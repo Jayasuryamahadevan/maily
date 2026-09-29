@@ -5,18 +5,15 @@
  * after both healthy rolling metrics and a minimum cooldown. * → paused.
  * Leaving 'paused' always requires a human (POST /deliverability/resume), with a recorded reason.
  */
-import { evaluateBreaker, WARMUP_DAYS } from '@relay/core';
-import { one, many, audit, enqueue } from '@relay/db';
+import { WARMUP_DAYS } from '@relay/core';
+import { one, many, audit, enqueue, breakerWindow } from '@relay/db';
 import type { Ctx } from './context.js';
 
 export async function evaluateBrand(ctx: Ctx, brandId: string) {
   const b = await one(ctx.db.pool, `SELECT id, org_id, name, send_status, send_status_changed_at FROM brands WHERE id = $1`, [brandId]);
   if (!b || b.send_status === 'paused' || b.send_status === 'under_review') return;
-  const w = await one(ctx.db.pool,
-    `SELECT COALESCE(sum(sent),0)::int AS sent, COALESCE(sum(hard_bounces),0)::int AS hard, COALESCE(sum(complaints),0)::int AS complaints,
-            COALESCE(sum(policy_blocks),0)::int AS blocks
-     FROM deliverability_daily WHERE brand_id = $1 AND provider = 'all' AND day >= current_date - 6`, [brandId]);
-  const v = evaluateBreaker({ sent: w!.sent, hardBounces: w!.hard, complaints: w!.complaints, policyBlocks: w!.blocks });
+  const { stats, verdict: v, since } = await breakerWindow(ctx.db.pool, brandId);
+  const w = { sent: stats.sent, hard: stats.hardBounces, complaints: stats.complaints, blocks: stats.policyBlocks };
 
   let to: string | null = null;
   if (v.state === 'pause') to = 'paused';
@@ -33,7 +30,7 @@ export async function evaluateBrand(ctx: Ctx, brandId: string) {
   await ctx.db.tx(async (tx) => {
     await tx.query(`UPDATE brands SET send_status = $2, send_status_reason = $3, send_status_changed_at = now() WHERE id = $1`, [brandId, to, reasons.join('; ')]);
     await tx.query(`INSERT INTO enforcement_actions (brand_id, from_status, to_status, actor, reasons, evidence) VALUES ($1,$2,$3,'system:breaker',$4,$5)`,
-      [brandId, b.send_status, to, reasons, JSON.stringify({ window: '7d', ...w, rates: v.rates })]);
+      [brandId, b.send_status, to, reasons, JSON.stringify({ window: since ? `since human resume at ${since.toISOString()}` : '7d', ...w, rates: v.rates })]);
     await audit(tx, { orgId: b.org_id, brandId, actor: 'system:breaker', action: `brand.send_status.${to}`, detail: { reasons, rates: v.rates } });
     if (to === 'paused' || to === 'throttled') {
       // Warn humans immediately, with the evidence — no silent throttling.
@@ -42,7 +39,7 @@ export async function evaluateBrand(ctx: Ctx, brandId: string) {
         await enqueue(tx, 'platform.email', {
           to: o.email,
           subject: `[Relay] ${b.name}: sending ${to}`,
-          text: `Relay ${to} sending for ${b.name}.\n\nWhy: ${reasons.join('; ')}\n7-day window: ${w!.sent} sent, ${w!.hard} hard bounces, ${w!.complaints} complaints.\n\n` +
+          text: `Relay ${to} sending for ${b.name}.\n\nWhy: ${reasons.join('; ')}\n${since ? 'Since the last human resume' : '7-day window'}: ${w.sent} sent, ${w.hard} hard bounces, ${w.complaints} complaints.\n\n` +
                 `See Deliverability in Relay for details and next steps.${to === 'paused' ? ' A human must review and resume sending.' : ` Throttling lifts only after metrics recover and the ${ctx.cfg.throttleRecoveryCooldownHours}h cooldown elapses.`}`,
         });
       }

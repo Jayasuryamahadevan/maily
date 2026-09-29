@@ -72,7 +72,8 @@ export const SEGMENT_EXAMPLES: { title: string; definition: SegmentGroup }[] = [
           { type: 'profile', field: 'properties.lifetime_value', op: 'gte', value: 500 },
           { type: 'profile', field: 'properties.tier', op: 'eq', value: 'gold' },
         ] },
-        { type: 'list', id: 'LIST_ID_TO_EXCLUDE', in: false },
+        // Placeholder: use the real list's uuid.
+        { type: 'list', id: '00000000-0000-4000-8000-000000000000', in: false },
       ],
     },
   },
@@ -164,13 +165,22 @@ Any other attribute must be written \`properties.<key>\` (e.g. \`properties.life
 Canonical metric names: ${Object.values(METRICS).map((m) => `\`${m}\``).join(', ')}. Custom metrics sent via the events API are also allowed (exact, case-sensitive name).
 
 ### 3. Membership condition
-\`{ "type": "list" | "segment", "id": "<id>", "in": true | false }\`
+\`{ "type": "list" | "segment", "id": "<uuid>", "in": true | false }\`
+
+The id must be the uuid of an existing list/segment in this brand; anything else is rejected.
 
 ## Operators (profile fields and event \`where\` filters)
 
 | op | value | meaning |
 |---|---|---|
 ${OPS.map(([op, v, m]) => `| \`${op}\` | ${v} | ${m} |`).join('\n')}
+
+### Value rules
+- Missing = absent, \`null\` or \`""\`. Objects/arrays count for \`exists\` but never compare (treated as missing by every other operator).
+- Text comparisons trim spaces and ignore case. A JSON number compared with \`eq\`/\`in\` against a numeric value compares numerically.
+- Numbers: \`12\`, \`-1.5\`, \`1e3\` (numbers or numeric strings). \`NaN\`, \`Infinity\`, \`0x10\`, \`1_000\` are not numbers.
+- Dates: ISO-8601 only — \`2026-01-15\`, \`2026-01-15T10:00:00Z\`, \`2026-01-15T10:00:00+05:30\`. No offset means UTC. Words like "yesterday"/"now" and US formats are not dates. For relative dates use \`within_last_days\` / \`more_than_days_ago\`.
+- A comparison whose value or target does not parse simply does not match.
 
 ## Examples
 
@@ -216,6 +226,8 @@ A flow (automation) is a JSON DAG (TypeScript type \`FlowDefinition\` in \`@rela
 ${NODE_TYPES.map(([t, s, d]) => `| \`${t}\` | ${s} | ${d} |`).join('\n')}
 
 \`smartSendingHours\` on \`send_email\`: skip if the profile received any marketing email in that many hours. Omit to use the brand default; set \`0\` only for time-critical messages such as the first abandoned-cart or welcome email.
+
+\`topicId\` on \`send_email\` is an optional active subscription-topic id for that brand. Omit it to use the brand’s default marketing topic. Relay checks the recipient’s latest topic choice immediately before every marketing send; global unsubscribe and suppression still win.
 
 ## Recommended defaults
 

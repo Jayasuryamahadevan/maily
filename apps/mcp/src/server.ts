@@ -4,7 +4,7 @@
  * Safety model (docs/ARCHITECTURE.md §8, "Compromised or over-eager AI agent"):
  *  - Tools are registered only when the API key holds every scope the tool needs, so an agent
  *    never even sees capabilities it cannot use.
- *  - There is no tool that activates a flow, approves a campaign, erases or unsubscribes a
+ *  - There is no tool that activates a flow, approves, resumes or cancels a campaign, erases or unsubscribes a
  *    profile, removes a suppression or overrides a deliverability pause. Those stay human-only.
  *  - `request_campaign_send` goes through the API's schedule endpoint: without `campaigns:send`
  *    the campaign becomes `pending_approval` and a human approves it in the UI.
@@ -18,7 +18,7 @@ import {
   DEFAULT_BREAKER, METRICS, validateFlow, validateSegment,
   type FlowDefinition, type Scope, type SegmentGroup,
 } from '@relay/core';
-import type { BrandClient, Profile, RelayClient } from '@relay/sdk';
+import type { BrandClient, FlowTraceStep, ProfileSummary, RelayClient } from '@relay/sdk';
 import { flowDslMarkdown, segmentDslMarkdown } from './docs.js';
 import { MAX_ITEMS, capList, fail, ok, pageResult, pct, summarizeExplanation, toToolError } from './format.js';
 
@@ -58,7 +58,7 @@ export const TOOL_SCOPES = {
   validate_flow: ['flows:read'],
   create_flow_draft: ['flows:write'],
   simulate_flow: ['flows:read', 'profiles:read'],
-  flow_report: ['flows:read'],
+  flow_report: ['flows:read', 'reports:read'],
   flow_library: ['flows:read'],
   deliverability_status: ['deliverability:read'],
   attribution_report: ['reports:read'],
@@ -85,7 +85,7 @@ const days = z.number().int().min(1).max(365).default(30).describe('Look-back wi
 const segmentDefinition = z.record(z.string(), z.unknown()).describe(
   'Segment definition (SegmentGroup JSON): root must be {"all":[...]}, {"any":[...]} or {"not":{...}}. Read resource relay://docs/segment-dsl for the full grammar and examples.');
 const flowDefinition = z.record(z.string(), z.unknown()).describe(
-  'FlowDefinition JSON: {trigger, entry, nodes, reentry, profileFilter?, exitOn?, holdoutPercent?}. Read resource relay://docs/flow-dsl for the grammar, defaults and examples.');
+  'FlowDefinition JSON: {trigger, entry, nodes, reentry, profileFilter?, exitOn?, holdoutPercent?}. A send_email node may include topicId; omit it for the brand default marketing topic. Read resource relay://docs/flow-dsl for the grammar, defaults and examples.');
 const audienceRef = z.object({ type: z.enum(['list', 'segment']), id: z.string().min(1) });
 
 const INSTRUCTIONS = `Relay is an email marketing platform where every send, skip and attributed dollar is a recorded decision.
@@ -136,7 +136,7 @@ export function createRelayMcpServer(opts: CreateRelayMcpServerOptions): McpServ
     return exact.id;
   }
 
-  const profileLine = (p: Profile) =>
+  const profileLine = (p: ProfileSummary & { suppression?: { reason: string } | null }) =>
     `${p.id} ${p.email ?? '(no email)'}${p.firstName || p.lastName ? ` (${[p.firstName, p.lastName].filter(Boolean).join(' ')})` : ''} consent=${p.emailConsent}${p.suppression ? ` SUPPRESSED:${p.suppression.reason}` : ''}`;
 
   // ---------------- identity ----------------
@@ -214,7 +214,11 @@ export function createRelayMcpServer(opts: CreateRelayMcpServerOptions): McpServ
     const id = await resolveProfile(api, a);
     if (typeof id !== 'string') return id;
     const page = await api.profiles.timeline(id, { limit: a.limit });
-    return pageResult('timeline item', page, (t) => `${t.at} ${t.type}: ${t.metric ?? t.subject ?? ''}`);
+    return pageResult('timeline item', page, (t) => {
+      const d = t.detail ?? {};
+      const status = t.kind === 'message' && typeof d.status === 'string' ? ` [${d.status}${typeof d.skipReason === 'string' ? `: ${d.skipReason}` : ''}]` : '';
+      return `${t.at} ${t.kind}: ${t.title}${t.machine ? ' (machine/bot, excluded from engagement)' : ''}${status}`;
+    });
   });
 
   // ---------------- segments ----------------
@@ -282,7 +286,7 @@ export function createRelayMcpServer(opts: CreateRelayMcpServerOptions): McpServ
     annotations: DRAFT,
   }, async (a, { api }) => {
     const t = await api.templates.create(a);
-    let warnings: string[] | null = null;
+    let warnings: string[] | null;
     try { warnings = (await api.templates.render({ templateId: t.id })).warnings; } catch { warnings = null; }
     const w = warnings === null ? 'Render check unavailable; run render_template.' : warnings.length ? `Warnings: ${warnings.join('; ')}` : 'No render warnings.';
     return ok(`Created template ${t.id} "${t.name}". ${w}`, { template: { id: t.id, name: t.name, format: t.format, version: t.version }, warnings });
@@ -306,7 +310,7 @@ export function createRelayMcpServer(opts: CreateRelayMcpServerOptions): McpServ
     const r = await api.templates.render(req);
     const size = Buffer.byteLength(r.html, 'utf8');
     return ok(
-      `Subject: ${r.subject}\nHTML size: ${(size / 1024).toFixed(1)} KB${size > 102 * 1024 ? ' (over Gmail 102KB clip limit!)' : ''}\n${r.warnings.length ? `Warnings:\n${r.warnings.map((w) => `- ${w}`).join('\n')}` : 'No warnings.'}`,
+      `${r.subject !== null ? `Subject: ${r.subject}\n` : ''}HTML size: ${(size / 1024).toFixed(1)} KB${size > 102 * 1024 ? ' (over Gmail 102KB clip limit!)' : ''}\n${r.warnings.length ? `Warnings:\n${r.warnings.map((w) => `- ${w}`).join('\n')}` : 'No warnings.'}`,
       { subject: r.subject, htmlBytes: size, warnings: r.warnings, text: r.text, ...(includeHtml ? { html: r.html.slice(0, 20_000) } : {}) },
       { maxString: 20_000 },
     );
@@ -394,7 +398,7 @@ export function createRelayMcpServer(opts: CreateRelayMcpServerOptions): McpServ
       `Recipients ${r.recipients}, sent ${r.sent}${skipped ? `, skipped: ${skipped}` : ''}.`,
       `Delivered ${rate(r.delivered)}, hard bounces ${rate(r.hardBounces)}, complaints ${rate(r.complaints)}, unsubscribes ${rate(r.unsubscribes)}.`,
       `Human clicks ${r.humanClicks} (${r.uniqueHumanClickers} unique, ${rate(r.uniqueHumanClickers)}); bot clicks excluded: ${r.botClicks}; human opens ${r.humanOpens}, machine opens excluded: ${r.machineOpens}.`,
-      `Revenue ${r.revenue} from ${r.orders} orders; ${lift}.`,
+      `Revenue ${r.revenue} ${r.currency} from ${r.orders} orders; ${lift}.`,
     ].join('\n'), { ...r, linkClicks: capList(r.linkClicks ?? []).items });
   });
 
@@ -416,7 +420,7 @@ export function createRelayMcpServer(opts: CreateRelayMcpServerOptions): McpServ
     annotations: READ,
   }, async (a, { api }) => {
     const f = await api.flows.get(a.flowId);
-    return ok(`Flow ${f.id} "${f.name}" ${f.status}: trigger ${describeTrigger(f.definition)}, ${Object.keys(f.definition?.nodes ?? {}).length} nodes, reentry ${f.definition?.reentry?.mode}${f.definition?.reentry?.windowHours ? ` ${f.definition.reentry.windowHours}h` : ''}, holdout ${f.definition?.holdoutPercent ?? 0}%, exitOn ${(f.definition?.exitOn ?? []).map((e) => e.metric).join(', ') || 'none'}.`, f);
+    return ok(`Flow ${f.id} "${f.name}" ${f.status}: trigger ${describeTrigger(f.definition)}, ${Object.keys(f.definition?.nodes ?? {}).length} nodes, reentry ${f.definition?.reentry?.mode}${f.definition?.reentry?.windowHours ? ` ${f.definition.reentry.windowHours}h` : ''}, holdout ${f.definition?.holdoutPercent ?? 0}%, exitOn ${(f.definition?.exitOn ?? []).map((e) => e.metric).join(', ') || 'none'}.${f.runCounts ? ` Runs: ${f.runCounts.total} total (${f.runCounts.active} active, ${f.runCounts.waiting} waiting, ${f.runCounts.completed} completed, ${f.runCounts.exited} exited, ${f.runCounts.failed} failed).` : ''}`, f);
   });
 
   tool('validate_flow', {
@@ -430,8 +434,10 @@ export function createRelayMcpServer(opts: CreateRelayMcpServerOptions): McpServ
       return ok(`Invalid: ${msg}`, { valid: false, errors: [msg] });
     }
     const r = await api.flows.validate(a.definition);
+    if (!r.valid) return ok(`Invalid:\n${r.errors.map((x) => `- ${x}`).join('\n')}`, { ...r, advice: [] });
     const advice = flowAdvice(a.definition as unknown as FlowDefinition);
-    return ok(r.valid ? `Valid.${advice.length ? `\nAdvice:\n${advice.map((x) => `- ${x}`).join('\n')}` : ''}` : `Invalid:\n${r.errors.map((x) => `- ${x}`).join('\n')}`, { ...r, advice });
+    const warnings = r.warnings ?? [];
+    return ok(`Valid.${warnings.length ? `\nWarnings:\n${warnings.map((x) => `- ${x}`).join('\n')}` : ''}${advice.length ? `\nAdvice:\n${advice.map((x) => `- ${x}`).join('\n')}` : ''}`, { ...r, advice });
   });
 
   tool('create_flow_draft', {
@@ -455,7 +461,6 @@ export function createRelayMcpServer(opts: CreateRelayMcpServerOptions): McpServ
       triggerEvent: z.object({
         metric: z.string().optional(),
         properties: z.record(z.string(), z.unknown()).optional(),
-        occurredAt: z.string().optional(),
       }).optional().describe('Synthetic trigger event for event-triggered flows (e.g. a Started Checkout with cart items).'),
     },
     annotations: READ,
@@ -464,13 +469,21 @@ export function createRelayMcpServer(opts: CreateRelayMcpServerOptions): McpServ
     if (typeof id !== 'string') return id;
     const r = await api.flows.simulate(a.flowId, { profileId: id, ...(a.triggerEvent ? { triggerEvent: a.triggerEvent } : {}) });
     const lines: string[] = [];
-    if (r.wouldEnter === false) lines.push(`Would NOT enter: ${r.entryRejection ?? 'unknown reason'}.`);
-    else lines.push(`Would enter${r.holdout ? ' (in HOLDOUT: receives nothing by design)' : ''}.`);
+    if (!r.entered) {
+      const why = r.steps.find((s) => s.kind === 'reject')?.note;
+      lines.push(`Would NOT enter: ${r.rejection ?? 'unknown reason'}${why ? ` (${why})` : ''}.`);
+    } else lines.push(`Would enter${r.holdout ? ' (in HOLDOUT: receives nothing by design)' : ''}.`);
     const steps = capList(r.steps ?? []);
-    if (steps.items.length) lines.push(`Path: ${steps.items.map((s) => `${s.node ?? '∅'}:${s.kind}${s.note ? `(${s.note})` : ''}`).join(' → ')}${steps.truncated ? ` … +${steps.truncated}` : ''}`);
-    for (const m of r.messages ?? []) {
-      lines.push(`- ${m.nodeId}${m.subject ? ` "${m.subject}"` : ''}: ${m.decision?.outcome ?? 'send'}${m.decision?.reason ? ` (${m.decision.reason})` : ''}`);
+    if (steps.items.length) lines.push(`Path: ${steps.items.map(stepLabel).join(' → ')}${steps.truncated ? ` … +${steps.truncated}` : ''}`);
+    const sends = (r.steps ?? []).filter((s) => s.kind === 'send');
+    if (sends.length) {
+      lines.push('Emails (simulated, nothing sent):');
+      for (const s of sends) {
+        const failed = (s.decision?.checks ?? []).filter((c) => !c.pass).map((c) => `${c.name}${c.detail ? `: ${c.detail}` : ''}`);
+        lines.push(`- ${s.nodeId ?? '?'}${s.note ? ` ${s.note}` : ''}: ${s.decision?.outcome ?? 'unknown'}${s.decision?.reason ? ` (${s.decision.reason})` : ''}${failed.length ? ` — ${failed.join('; ')}` : ''}`);
+      }
     }
+    for (const n of r.notes ?? []) lines.push(`Note: ${n}`);
     return ok(lines.join('\n'), r);
   });
 
@@ -484,10 +497,19 @@ export function createRelayMcpServer(opts: CreateRelayMcpServerOptions): McpServ
     const nodes = capList(r.nodes ?? []);
     const lines = nodes.items.map((n) => {
       const sk = Object.entries(n.skipped ?? {}).map(([k, v]) => `${k}×${v}`).join(', ');
-      return `- ${n.nodeId}${n.type ? ` (${n.type})` : ''}: sends ${n.sends}${sk ? `, skipped ${sk}` : ''}${n.humanClicks !== undefined ? `, human clicks ${n.humanClicks}` : ''}${n.revenue !== undefined ? `, revenue ${n.revenue}` : ''}`;
+      return `- ${n.nodeId}${n.label && n.label !== n.nodeId ? ` "${n.label}"` : ''}: reached ${n.reached}, sends ${n.sent}${sk ? `, skipped ${sk}` : ''}${n.deferred ? `, deferred ${n.deferred}` : ''}${n.failed ? `, failed ${n.failed}` : ''}, delivered ${n.delivered}, human clicks ${n.humanClicks} (bot clicks excluded: ${n.botClicks}), revenue ${n.revenue} ${r.currency} from ${n.orders} orders`;
     });
-    const lift = r.lift ? `Holdout lift ${pct(r.lift.absoluteLift)} abs (${r.lift.significant ? 'significant' : 'not significant'}).` : 'No holdout lift available.';
-    return ok(`Flow ${a.flowId}, last ${a.days} days${r.entered !== undefined ? `: ${r.entered} entered` : ''}.\n${lines.join('\n')}\n${lift}`, { ...r, nodes: nodes.items });
+    const t = r.totals;
+    const lift = r.lift
+      ? `Holdout lift ${pct(r.lift.absoluteLift)} abs (${r.lift.significant ? 'significant' : 'not significant'}).`
+      : r.holdout ? `Holdout ${r.holdoutPercent}%: ${r.holdout.n} held out vs ${r.treated.n} treated; too few for lift (needs 100+ in each group).` : 'No holdout configured; lift cannot be measured.';
+    return ok([
+      `Flow ${a.flowId}, last ${r.days} days: ${r.entered} entered.`,
+      `Totals: sends ${t.sent}, human clicks ${t.humanClicks}, revenue ${t.revenue} ${r.currency} from ${t.orders} orders.`,
+      ...(lines.length ? lines : ['No email steps.']),
+      ...(nodes.truncated ? [`… ${nodes.truncated} more steps omitted.`] : []),
+      lift,
+    ].join('\n'), { ...r, nodes: nodes.items });
   });
 
   tool('flow_library', {
@@ -498,7 +520,7 @@ export function createRelayMcpServer(opts: CreateRelayMcpServerOptions): McpServ
   }, async (_a, { api }) => {
     const page = await api.flows.library();
     return pageResult('library flow', { data: page.data ?? [], nextCursor: page.nextCursor ?? null },
-      (f) => `${f.key} "${f.name}"${f.description ? `: ${f.description}` : ''}`);
+      (f) => `${f.id} "${f.name}"${f.description ? `: ${f.description}` : ''}${f.requires?.length ? ` (before activating: ${f.requires.join(' ')})` : ''}`);
   });
 
   // ---------------- deliverability, reports, billing ----------------
@@ -517,10 +539,10 @@ export function createRelayMcpServer(opts: CreateRelayMcpServerOptions): McpServ
     const lines = [
       `Send status: ${d.sendStatus}${d.sendStatusReason ? ` (${d.sendStatusReason})` : ''}.`,
       `Breaker: ${d.breaker?.state ?? 'unknown'}${d.breaker?.reasons?.length ? ` — ${d.breaker.reasons.join('; ')}` : ''}.`,
-      r ? `Rates (${a.days}d): complaints ${pct(r.complaint, 3)} (Gmail target < 0.10%, never ≥ 0.30%; Relay pauses at ${pct(DEFAULT_BREAKER.complaintPause)}), hard bounces ${pct(r.bounce)} (healthy < 2%, Relay pauses at ${pct(DEFAULT_BREAKER.bouncePause, 0)}), policy blocks ${pct(r.block)}.` : '',
+      r ? `Breaker rates (rolling ${d.window?.days ?? 7}d, ${d.window?.sent ?? 0} sent): complaints ${pct(r.complaint, 3)} (Gmail target < 0.10%, never ≥ 0.30%; Relay pauses at ${pct(DEFAULT_BREAKER.complaintPause)}), hard bounces ${pct(r.bounce)} (healthy < 2%, Relay pauses at ${pct(DEFAULT_BREAKER.bouncePause, 0)}), policy blocks ${pct(r.block)}.` : '',
       d.warmup ? `Warm-up day ${d.warmup.day}: ${d.warmup.sentToday}/${d.warmup.dailyCap} sent today.` : 'Not warming up.',
       domains ? `Domains: ${domains.data.map((x) => `${x.domain}=${x.status}`).join(', ') || 'none configured'}.` : 'Domains: unavailable.',
-      d.enforcement?.length ? `Enforcement actions: ${d.enforcement.slice(0, 5).map((e) => `${e.at} ${e.action}: ${e.reason}`).join('; ')}.` : 'No enforcement actions.',
+      d.enforcement?.length ? `Enforcement actions: ${d.enforcement.slice(0, 5).map((e) => `${e.at} ${e.fromStatus} → ${e.toStatus} by ${e.actor}: ${e.reason}`).join('; ')}.` : 'No enforcement actions.',
     ].filter(Boolean);
     return ok(lines.join('\n'), { ...d, daily: (d.daily ?? []).slice(-31), domains: domains?.data ?? null });
   });
@@ -532,9 +554,10 @@ export function createRelayMcpServer(opts: CreateRelayMcpServerOptions): McpServ
     annotations: READ,
   }, async (a, { api }) => {
     const r = await api.reports.attribution({ days: a.days });
-    const models = (r.models ?? []).map((m) => `- ${m.name}: revenue ${m.revenue}, orders ${m.orders}`).join('\n');
-    const truth = r.shopifyTruth ? `Shopify total: revenue ${r.shopifyTruth.revenue}, orders ${r.shopifyTruth.orders}.` : '';
-    return ok(`Attribution, last ${a.days} days:\n${models || '(no models returned)'}\n${truth}\nPrefer the human-click models; open-based numbers are inflated by Apple MPP.`, r);
+    const models = (r.models ?? []).map((m) => `- ${m.label}: revenue ${m.revenue} ${r.currency}, orders ${m.orders}${m.isDefault ? ' [brand model]' : ''}${m.isIndustryDefault ? ' [counts machine opens/bot clicks]' : ''}`).join('\n');
+    const truth = r.shopifyTruth ? `Shopify total: revenue ${r.shopifyTruth.revenue} ${r.currency}, orders ${r.shopifyTruth.orders}.` : 'No Shopify orders recorded.';
+    const notes = (r.notes ?? []).map((n) => `Note: ${n}`).join('\n');
+    return ok(`Attribution, last ${r.days} days (${r.ordersConsidered} profile-linked orders considered):\n${models || '(no models returned)'}\n${truth}${notes ? `\n${notes}` : ''}\nPrefer the human-click models; open-based numbers are inflated by Apple MPP.`, r);
   });
 
   tool('billing_usage', {
@@ -544,8 +567,8 @@ export function createRelayMcpServer(opts: CreateRelayMcpServerOptions): McpServ
     annotations: READ,
   }, async (_a, { api }) => {
     const u = await api.billing.usage();
-    const f = u.forecast as { projected?: number; willChangeTier?: boolean; projectedTier?: { name?: string } };
-    return ok(`Period ${u.period}: ${u.messagedProfiles} messaged profiles so far.${f?.projected !== undefined ? ` Forecast ${f.projected}${f.projectedTier?.name ? ` (${f.projectedTier.name})` : ''}${f.willChangeTier ? ', WILL change tier' : ''}.` : ''}`, u);
+    const f = u.forecast;
+    return ok(`Period ${u.period}: ${u.messagedProfiles} messaged profiles so far (tier ${f.currentTier.name}). Month-end forecast ${f.projected} (${f.projectedTier.name})${f.willChangeTier ? ', WILL change tier' : ''}; method: ${f.method}.`, u);
   });
 
   // ---------------- events ----------------
@@ -640,6 +663,10 @@ Do not change anything; this is an investigation.`,
   }));
 
   return server;
+}
+
+function stepLabel(s: FlowTraceStep): string {
+  return `${s.nodeId ?? '∅'}:${s.kind}${s.note ? `(${s.note})` : ''}`;
 }
 
 function describeTrigger(d: FlowDefinition | undefined): string {

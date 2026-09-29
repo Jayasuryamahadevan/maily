@@ -8,7 +8,7 @@ import { KNOWN_METRICS } from '@/lib/lookups';
 import type { Duration, DurationUnit, FlowNode, SendEmailNode, SplitNode, UpdateProfileNode } from '@/lib/types';
 import { branchLetter } from './graph';
 
-export interface FormCtx { brandId: string; templates: PickerItem[]; lists: PickerItem[]; segments: PickerItem[]; metricsListId: string }
+export interface FormCtx { brandId: string; templates: PickerItem[]; lists: PickerItem[]; segments: PickerItem[]; topics: PickerItem[]; metricsListId: string }
 
 export function MetricsDatalist({ id }: { id: string }) {
   return <datalist id={id}>{KNOWN_METRICS.map((m) => <option key={m} value={m} />)}</datalist>;
@@ -84,6 +84,7 @@ function SplitForm({ node, onChange }: { node: SplitNode; onChange: (n: FlowNode
 
 function EmailForm({ node, onChange, ctx }: { node: SendEmailNode; onChange: (n: FlowNode) => void; ctx: FormCtx }) {
   const missing = node.templateId && !ctx.templates.some((t) => t.id === node.templateId);
+  const topicMissing = node.topicId && !ctx.topics.some((t) => t.id === node.topicId);
   return (
     <div className="form-grid">
       <div className="stack-sm span-2">
@@ -103,6 +104,16 @@ function EmailForm({ node, onChange, ctx }: { node: SendEmailNode; onChange: (n:
         onChange={(e) => onChange({ ...node, subject: e.target.value })} />
       <TextField className="span-2" label="Preheader" value={node.preheader ?? ''}
         onChange={(e) => onChange({ ...node, preheader: e.target.value || undefined })} />
+      <div className="span-2 stack-sm">
+        <SelectField label="Subscription topic" value={node.topicId ?? ''}
+          hint="Checked immediately before sending. Choose a category or use the brand’s default marketing topic."
+          onChange={(e) => onChange({ ...node, topicId: e.target.value || undefined })}>
+          <option value="">Marketing emails (brand default)</option>
+          {topicMissing && <option value={node.topicId}>{node.topicId} (not found or archived)</option>}
+          {ctx.topics.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+        </SelectField>
+        <Link className="small" href={`/b/${ctx.brandId}/settings/subscriptions`}>Manage subscription topics</Link>
+      </div>
       <TextField label="Smart sending (hours)" type="number" min={0} value={node.smartSendingHours ?? ''}
         hint="Skip if the profile got any marketing email within this many hours. 0 disables; default 16h."
         onChange={(e) => onChange({ ...node, smartSendingHours: e.target.value === '' ? undefined : Math.max(0, Number(e.target.value)) })} />

@@ -8,7 +8,7 @@ export function Tabs<K extends string>({ tabs, value, onChange, label }: { tabs:
   const base = useId();
   const refs = useRef<(HTMLButtonElement | null)[]>([]);
   const onKey = (e: KeyboardEvent, i: number) => {
-    let n = i;
+    let n: number;
     if (e.key === 'ArrowRight') n = (i + 1) % tabs.length;
     else if (e.key === 'ArrowLeft') n = (i - 1 + tabs.length) % tabs.length;
     else if (e.key === 'Home') n = 0;

@@ -1,6 +1,6 @@
 import { createSign, generateKeyPairSync } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { isValidSnsCertUrl, parseArf, parseDsn, parseSesNotification, snsStringToSign, verifySnsSignature } from './feedback.js';
+import { isValidSnsCertUrl, parseArf, parseDsn, parseSesNotification, snsStringToSign, SnsCertUnavailableError, verifySnsSignature } from './feedback.js';
 
 const mail = {
   timestamp: '2026-09-25T10:00:00.000Z',
@@ -93,7 +93,8 @@ describe('verifySnsSignature', () => {
     expect(await verifySnsSignature({ ...s, SignatureVersion: '3' }, fetchCert)).toBe(false);
     const other = generateKeyPairSync('rsa', { modulusLength: 2048 }).publicKey.export({ type: 'spki', format: 'pem' }) as string;
     expect(await verifySnsSignature(s, async () => other)).toBe(false);
-    expect(await verifySnsSignature(s, async () => { throw new Error('net'); })).toBe(false);
+    // A download failure is not a verdict: it throws so the endpoint can answer 5xx and SNS retries.
+    await expect(verifySnsSignature(s, async () => { throw new Error('net'); })).rejects.toBeInstanceOf(SnsCertUnavailableError);
   });
 
   it('validates cert URLs', () => {

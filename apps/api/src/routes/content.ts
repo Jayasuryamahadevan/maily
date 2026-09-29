@@ -1,43 +1,31 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { validateSegment, isTimeRelative, notFound, invalid, emailHash } from '@relay/core';
-import { one, many, enqueue, audit, upsertProfile, previewSegment, assertNoSegmentCycle, getProfile } from '@relay/db';
+import { validateSegment, isTimeRelative, notFound, invalid, RelayError } from '@relay/core';
+import { one, many, enqueue, audit, previewSegment, assertNoSegmentCycle, getProfile, type Queryable } from '@relay/db';
 import { renderTemplate, renderSubject, lintEmail } from '@relay/mail';
 import { route, camel, page } from '../http.js';
 import { requireBrand } from '../auth.js';
 import type { AppCtx } from '../context.js';
 import { profileJson } from './profiles.js';
 
-// ---------- list-import screening ----------
-
-const ROLE_LOCALS = new Set(['admin', 'administrator', 'info', 'sales', 'support', 'contact', 'hello', 'office', 'noreply', 'no-reply', 'postmaster',
-  'abuse', 'webmaster', 'hostmaster', 'billing', 'marketing', 'team', 'help', 'mail', 'root', 'security', 'privacy', 'jobs', 'careers', 'hr']);
-const DISPOSABLE = new Set(['mailinator.com', 'guerrillamail.com', '10minutemail.com', 'tempmail.com', 'temp-mail.org', 'yopmail.com',
-  'trashmail.com', 'sharklasers.com', 'getnada.com', 'dispostable.com', 'maildrop.cc', 'throwawaymail.com', 'fakeinbox.com']);
-const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
-
-/** Minimal RFC 4180 CSV parser (quoted fields, escaped quotes, CRLF). */
-export function parseCsv(text: string): string[][] {
-  const rows: string[][] = [];
-  let row: string[] = [], field = '', q = false;
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i]!;
-    if (q) {
-      if (c === '"' && text[i + 1] === '"') { field += '"'; i++; }
-      else if (c === '"') q = false;
-      else field += c;
-    } else if (c === '"') q = true;
-    else if (c === ',') { row.push(field); field = ''; }
-    else if (c === '\n' || c === '\r') {
-      if (c === '\r' && text[i + 1] === '\n') i++;
-      row.push(field); field = '';
-      if (row.some((f) => f !== '')) rows.push(row);
-      row = [];
-    } else field += c;
-  }
-  row.push(field);
-  if (row.some((f) => f !== '')) rows.push(row);
-  return rows;
+/**
+ * Live or paused flows whose definition (any version, so runs still finishing an older version
+ * count) references the segment, directly or through segments that nest it. Ids are UUIDs, so a
+ * text match is exact enough and deliberately conservative across trigger, filter and conditions.
+ */
+export async function flowsDependingOnSegment(tx: Queryable, brandId: string, segmentId: string): Promise<{ id: string; name: string }[]> {
+  return many(tx,
+    `WITH RECURSIVE up(id, depth) AS (
+       SELECT $2::uuid, 0
+       UNION
+       SELECT s.id, up.depth + 1 FROM segments s JOIN up ON s.definition::text LIKE '%' || up.id::text || '%'
+       WHERE s.brand_id = $1 AND s.id <> up.id AND up.depth < 10
+     ), ids AS (SELECT DISTINCT id::text AS id FROM up)
+     SELECT f.id, f.name FROM flows f
+     WHERE f.brand_id = $1 AND f.status IN ('live', 'paused') AND EXISTS (
+       SELECT 1 FROM ids WHERE f.definition::text LIKE '%' || ids.id || '%'
+         OR EXISTS (SELECT 1 FROM flow_versions v WHERE v.brand_id = $1 AND v.flow_id = f.id AND v.definition::text LIKE '%' || ids.id || '%'))
+     ORDER BY f.name`, [brandId, segmentId]) as Promise<{ id: string; name: string }[]>;
 }
 
 export default async function contentRoutes(app: FastifyInstance, ctx: AppCtx) {
@@ -128,71 +116,9 @@ export default async function contentRoutes(app: FastifyInstance, ctx: AppCtx) {
     });
   });
 
-  route(app, {
-    method: 'POST', url: '/v1/brands/:brandId/imports', summary: 'Import a CSV of contacts with consent attestation and list screening', scope: 'profiles:write',
-    body: z.object({
-      listId: z.string().uuid().optional(),
-      csv: z.string().min(1).max(20_000_000),
-      consent: z.object({ state: z.enum(['subscribed', 'never_subscribed']), attestation: z.string().min(10).max(1000), source: z.string().min(1).max(200) }),
-    }),
-  }, async (req) => {
-    const { brandId } = P(req);
-    const a = await requireBrand(ctx, req, brandId, 'profiles:write');
-    const b = req.parsed.body;
-    const rows = parseCsv(b.csv);
-    if (rows.length < 2) throw invalid('CSV needs a header row and at least one contact');
-    if (rows.length > 50_001) throw invalid('At most 50,000 rows per import; split the file');
-    const header = rows[0]!.map((h) => h.trim().toLowerCase().replace(/\s+/g, '_'));
-    const ei = header.indexOf('email');
-    if (ei < 0) throw invalid('CSV needs an "email" column');
-    const known: Record<string, string> = { first_name: 'firstName', last_name: 'lastName', phone: 'phone', country: 'country', timezone: 'timezone', external_id: 'externalId' };
-
-    const report = { rows: rows.length - 1, imported: 0, duplicates: 0, invalid: 0, role: 0, disposable: 0, suppressed: 0, globallyInvalid: 0, consentDowngraded: false, warnings: [] as string[] };
-    const seen = new Set<string>();
-    const candidates: { email: string; fields: string[] }[] = [];
-    for (const r of rows.slice(1)) {
-      const email = (r[ei] ?? '').trim().toLowerCase();
-      if (!EMAIL.test(email)) { report.invalid++; continue; }
-      if (seen.has(email)) { report.duplicates++; continue; }
-      seen.add(email);
-      const [local, domain] = email.split('@') as [string, string];
-      if (ROLE_LOCALS.has(local)) { report.role++; continue; }
-      if (DISPOSABLE.has(domain)) { report.disposable++; continue; }
-      candidates.push({ email, fields: r });
-    }
-    // Purchased/scraped lists look like this: many role accounts and invalid addresses.
-    const n = report.rows || 1;
-    if ((report.role + report.invalid) / n > 0.1 && b.consent.state === 'subscribed') {
-      report.consentDowngraded = true;
-      report.warnings.push('More than 10% of rows are role accounts or invalid — this looks like a purchased or scraped list. Contacts were imported as "never subscribed" and will not receive marketing email. Collect consent (e.g. a re-permission campaign sent by you from your own systems, or a signup form) instead.');
-    }
-    const consentState = report.consentDowngraded ? 'never_subscribed' : b.consent.state;
-
-    await db.brand(brandId, async (tx) => {
-      for (const c of candidates) {
-        const sup = await one(tx, `SELECT 1 FROM suppressions WHERE brand_id = $1 AND email = $2`, [brandId, c.email]);
-        if (sup) { report.suppressed++; continue; }
-        const g = await one(tx, `SELECT 1 FROM global_invalid_addresses WHERE email_hash = $1`, [emailHash(c.email)]);
-        if (g) { report.globallyInvalid++; continue; }
-        const props: Record<string, unknown> = {};
-        const input: Record<string, unknown> = { email: c.email };
-        header.forEach((h, i) => {
-          if (i === ei || !h) return;
-          const v = c.fields[i]?.trim();
-          if (!v) return;
-          if (known[h]) input[known[h]] = v; else props[h] = v;
-        });
-        const r = await upsertProfile(tx, brandId, {
-          ...input, properties: props,
-          consent: consentState === 'subscribed' ? { state: 'subscribed', source: `import:${b.consent.source}` } : undefined,
-        } as any);
-        if (b.listId) await tx.query(`INSERT INTO list_members (brand_id, list_id, profile_id, source) VALUES ($1,$2,$3,'import') ON CONFLICT DO NOTHING`, [brandId, b.listId, r.profile.id]);
-        report.imported++;
-      }
-      await audit(tx, { orgId: a.orgId, brandId, actor: a.actor, action: 'import.completed', detail: { ...report, attestation: b.consent.attestation, source: b.consent.source }, ip: req.ip });
-    });
-    return report;
-  });
+  // CSV contact imports use the staged, worker-parsed flow (POST /v1/brands/:brandId/profile-imports,
+  // routes/profiles.ts). The former inline POST /imports parsed up to 20 MB on the request thread and
+  // could bulk-subscribe; it was removed rather than kept as a second, weaker path.
 
   // ---------- segments ----------
   route(app, { method: 'GET', url: '/v1/brands/:brandId/segments', summary: 'List segments', scope: 'segments:read' }, async (req) => {
@@ -253,6 +179,14 @@ export default async function contentRoutes(app: FastifyInstance, ctx: AppCtx) {
     const def = req.parsed.body.definition !== undefined ? validateSegment(req.parsed.body.definition) : null;
     return db.brand(brandId, async (tx) => {
       if (def) await assertNoSegmentCycle(tx, brandId, id, def);
+      // Changing who a live flow reaches is equivalent to editing and re-activating it, so a
+      // definition change to a segment a live/paused flow depends on (directly or via nested
+      // segments) also needs flows:activate. Renames change nothing and stay segments:write.
+      const flows = def ? await flowsDependingOnSegment(tx, brandId, id) : [];
+      if (flows.length && !a.scopes.includes('flows:activate')) {
+        throw new RelayError('forbidden', `This segment is used by live flows (${flows.map((f) => `"${f.name}"`).join(', ')}); changing its definition requires flows:activate`,
+          403, { requires: 'flows:activate', flows });
+      }
       const s = await one(tx,
         `UPDATE segments SET name = COALESCE($3, name), definition = COALESCE($4, definition), time_relative = COALESCE($5, time_relative),
            version = version + CASE WHEN $4::jsonb IS NULL THEN 0 ELSE 1 END, eval_status = CASE WHEN $4::jsonb IS NULL THEN eval_status ELSE 'pending' END
@@ -260,7 +194,8 @@ export default async function contentRoutes(app: FastifyInstance, ctx: AppCtx) {
         [brandId, id, req.parsed.body.name ?? null, def ? JSON.stringify(def) : null, def ? isTimeRelative(def) : null]);
       if (!s) throw notFound('Segment');
       if (def) await enqueue(tx, 'segment.evaluate', { segmentId: id }, { brandId, lane: 'bulk', dedupeKey: id });
-      await audit(tx, { orgId: a.orgId, brandId, actor: a.actor, action: 'segment.updated', target: `segment:${id}` });
+      await audit(tx, { orgId: a.orgId, brandId, actor: a.actor, action: 'segment.updated', target: `segment:${id}`,
+        detail: { definitionChanged: !!def, version: s.version, ...(flows.length ? { liveFlows: flows } : {}) }, ip: req.ip });
       return camel(s);
     });
   });

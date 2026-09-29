@@ -14,6 +14,8 @@ export interface PreflightInput {
   kind: MessageKind;
   now: Date;
   profile: { email: string | null; consent: ConsentState; timezone?: string | null };
+  /** Optional recipient-level marketing category selected by this message. */
+  topic?: { name: string; subscribed: boolean; available: boolean } | null;
   /** Suppression reason for this address in this brand (or platform-wide invalid), if any. */
   suppression: string | null;
   brand: { status: BrandSendStatus; reviewApproved: boolean };
@@ -38,7 +40,7 @@ export type Decision =
 
 export type SkipReason =
   | 'no_email' | 'invalid_email' | 'suppressed' | 'not_subscribed' | 'brand_paused' | 'brand_not_approved'
-  | 'domain_unverified' | 'dmarc_missing' | 'smart_sending' | 'holdout';
+  | 'domain_unverified' | 'dmarc_missing' | 'smart_sending' | 'holdout' | 'topic_unsubscribed' | 'topic_unavailable';
 
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
@@ -61,6 +63,9 @@ export function decide(i: PreflightInput): Decision {
   if (i.kind === 'marketing') {
     if (i.profile.consent !== 'subscribed') return fail('consent', 'not_subscribed', i.profile.consent);
     pass('consent');
+    if (i.topic && !i.topic.available) return fail('subscription_topic', 'topic_unavailable', i.topic.name);
+    if (i.topic && !i.topic.subscribed) return fail('subscription_topic', 'topic_unsubscribed', i.topic.name);
+    if (i.topic) pass('subscription_topic', i.topic.name);
   }
 
   if (!i.brand.reviewApproved) return fail('brand_review', 'brand_not_approved', 'Brand onboarding review not approved yet');
@@ -76,11 +81,8 @@ export function decide(i: PreflightInput): Decision {
 
   if (i.holdout) return fail('holdout', 'holdout', 'Profile is in the holdout group');
 
-  if (i.kind === 'marketing' && i.smartSendingHours > 0 && i.hoursSinceLastMarketing !== null &&
-      i.hoursSinceLastMarketing < i.smartSendingHours) {
-    return fail('smart_sending', 'smart_sending',
-      `Last marketing email ${i.hoursSinceLastMarketing.toFixed(1)}h ago (< ${i.smartSendingHours}h)`);
-  }
+  const smart = smartSendingViolation(i.kind, i.smartSendingHours, i.hoursSinceLastMarketing);
+  if (smart) return fail('smart_sending', 'smart_sending', smart);
   pass('smart_sending');
 
   if (i.kind === 'marketing' && i.quietHours) {
@@ -104,6 +106,15 @@ export function decide(i: PreflightInput): Decision {
   pass('daily_capacity');
 
   return { outcome: 'send', checks };
+}
+
+/**
+ * The frequency-cap rule, shared by decide() and the send pipeline's final in-transaction
+ * re-check (which also counts in-flight 'sending' messages). Returns the failure detail, or null.
+ */
+export function smartSendingViolation(kind: MessageKind, windowHours: number, hoursSinceLastMarketing: number | null): string | null {
+  if (kind !== 'marketing' || windowHours <= 0 || hoursSinceLastMarketing === null || hoursSinceLastMarketing >= windowHours) return null;
+  return `Last marketing email ${hoursSinceLastMarketing.toFixed(1)}h ago (< ${windowHours}h)`;
 }
 
 export function localHour(now: Date, tz?: string | null): number {

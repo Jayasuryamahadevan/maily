@@ -9,33 +9,36 @@ import { Alert, ErrorBanner, LiveRegion, SkeletonRows } from '@/components/ui/Fe
 import { Checkbox, SegControl, SelectField, TextField } from '@/components/ui/Field';
 import { StatusBadge } from '@/components/ui/Status';
 import { InfoTip } from '@/components/ui/Tooltip';
-import { api, bp, errorMessage } from '@/lib/api';
+import { api, ApiError, bp, errorMessage } from '@/lib/api';
 import { useBrand } from '@/lib/brand';
 import { fmtDateTime, fmtInt } from '@/lib/format';
 import { useApi, useDebounced, useMutation } from '@/lib/hooks';
 import { useLists, useSegments, useTemplates } from '@/lib/lookups';
 import { roleAtLeast, useSession } from '@/lib/session';
-import type { AudienceRef, Campaign, List, Preflight, RenderResult, Segment } from '@/lib/types';
+import type { AudienceRef, Campaign, List, Preflight, RenderResult, Segment, SubscriptionTopic } from '@/lib/types';
 import { audienceSummary } from './audience';
 import { PreflightResult } from './Preflight';
+import { useConfirm } from '@/components/ui/ConfirmDialog';
 
 interface Form {
   name: string; templateId: string; subject: string; preheader: string; fromName: string; fromEmail: string;
-  include: AudienceRef[]; exclude: AudienceRef[]; smartSendingHours: number | ''; holdoutPercent: number | '';
+  topicId: string; include: AudienceRef[]; exclude: AudienceRef[]; smartSendingHours: number | ''; holdoutPercent: number | '';
 }
-const EMPTY: Form = { name: '', templateId: '', subject: '', preheader: '', fromName: '', fromEmail: '', include: [], exclude: [], smartSendingHours: '', holdoutPercent: 0 };
+const EMPTY: Form = { name: '', templateId: '', subject: '', preheader: '', fromName: '', fromEmail: '', topicId: '', include: [], exclude: [], smartSendingHours: '', holdoutPercent: 0 };
 
 const STEPS = ['Basics', 'Content', 'Audience', 'Sending', 'Review & preflight'] as const;
 
 const fromCampaign = (c: Campaign): Form => ({
   name: c.name, templateId: c.templateId ?? '', subject: c.subject ?? '', preheader: c.preheader ?? '',
   fromName: c.fromName ?? '', fromEmail: c.fromEmail ?? '',
+  topicId: c.topicId ?? '',
   include: c.audience?.include ?? [], exclude: c.audience?.exclude ?? [],
   smartSendingHours: c.smartSendingHours ?? '', holdoutPercent: c.holdoutPercent ?? 0,
 });
 
 const toBody = (f: Form) => ({
   name: f.name, templateId: f.templateId, subject: f.subject,
+  topicId: f.topicId || undefined,
   preheader: f.preheader || undefined, fromName: f.fromName || undefined, fromEmail: f.fromEmail || undefined,
   audience: { include: f.include, exclude: f.exclude },
   smartSendingHours: f.smartSendingHours === '' ? undefined : f.smartSendingHours,
@@ -51,6 +54,7 @@ export function CampaignWizard({ campaignId }: { campaignId?: string }) {
   const lists = useLists(brandId);
   const segments = useSegments(brandId);
   const templates = useTemplates(brandId);
+  const topics = useApi<{ data: SubscriptionTopic[] }>(bp(brandId, '/subscription-topics'));
 
   const [form, setForm] = useState<Form>(EMPTY);
   const [loaded, setLoaded] = useState(!campaignId);
@@ -77,6 +81,11 @@ export function CampaignWizard({ campaignId }: { campaignId?: string }) {
       setDefaultsApplied(true);
     }
   }, [brand, campaignId, defaultsApplied]);
+  useEffect(() => {
+    if (campaignId || form.topicId || !topics.data) return;
+    const fallback = topics.data.data.find((t) => t.isDefault && t.status === 'active') ?? topics.data.data.find((t) => t.status === 'active');
+    if (fallback) setForm((f) => ({ ...f, topicId: fallback.id }));
+  }, [campaignId, form.topicId, topics.data]);
 
   const set = <K extends keyof Form>(k: K, v: Form[K]) => { setForm((f) => ({ ...f, [k]: v })); setDirty(true); setStatus(''); };
 
@@ -103,6 +112,7 @@ export function CampaignWizard({ campaignId }: { campaignId?: string }) {
     name: !form.name.trim() ? 'Name is required' : null,
     templateId: !form.templateId ? 'Choose a template' : null,
     subject: !form.subject.trim() ? 'Subject is required' : null,
+    topicId: topics.data?.data.some((t) => t.status === 'active') && !form.topicId ? 'Choose a subscription topic' : null,
     include: form.include.length === 0 ? 'Include at least one list or segment' : null,
     holdout: form.holdoutPercent !== '' && (form.holdoutPercent < 0 || form.holdoutPercent > 50) ? 'Holdout must be 0–50%' : null,
   };
@@ -172,7 +182,13 @@ export function CampaignWizard({ campaignId }: { campaignId?: string }) {
                 <TextField label="Holdout (%)" type="number" min={0} max={50} value={form.holdoutPercent} error={errors.holdout}
                   onChange={(e) => set('holdoutPercent', e.target.value === '' ? '' : Number(e.target.value))}
                   hint="A random share of the audience does NOT get the email. Comparing their orders with recipients’ shows the revenue this campaign actually caused (incrementality), not just revenue that would have happened anyway. 5–10% is typical." />
+                <SelectField label="Subscription topic" value={form.topicId} onChange={(e) => set('topicId', e.target.value)} error={errors.topicId}
+                  hint="Recipients can turn off this category from the Preferences link; global unsubscribe and suppression still override every topic.">
+                  <option value="">Choose a topic…</option>
+                  {(topics.data?.data ?? []).filter((t) => t.status === 'active').map((t) => <option key={t.id} value={t.id}>{t.name}{t.isDefault ? ' (default)' : ''}</option>)}
+                </SelectField>
               </div>
+              {topics.error && <ErrorBanner error={topics.error} onRetry={topics.reload} title="Could not load subscription topics" />}
             </Card>
           )}
         </fieldset>
@@ -277,6 +293,7 @@ function ReviewStep({ brandId, form, campaign, editable, dirty, lists, segments,
   lists?: List[]; segments?: Segment[]; templates?: { id: string; name: string }[];
   saveFirst: () => Promise<string | null>; onScheduled: (c: Campaign) => void; blockingForm: string[];
 }) {
+  const { ask, dialog } = useConfirm();
   const id = campaign?.id;
   const [preflight, setPreflight] = useState<Preflight | null>(null);
   const [when, setWhen] = useState<'now' | 'later'>('now');
@@ -308,6 +325,7 @@ function ReviewStep({ brandId, form, campaign, editable, dirty, lists, segments,
 
   return (
     <div className="stack">
+      {dialog}
       <Card title="Summary">
         <dl className="kv">
           <dt>Name</dt><dd>{form.name || '—'}</dd>
@@ -342,7 +360,7 @@ function ReviewStep({ brandId, form, campaign, editable, dirty, lists, segments,
             {when === 'later' && <TextField label="Send at (your local time)" type="datetime-local" value={sendAt} onChange={(e) => setSendAt(e.target.value)} error={sendAt && laterInvalid ? 'Pick a time in the future' : null} />}
             <ErrorBanner error={schedule.error} title="Could not schedule" />
             <div className="row">
-              <Button variant="primary" loading={schedule.pending} disabled={blocked || laterInvalid} onClick={() => { if (confirm(when === 'now' ? `Send “${form.name}” now to ~${fmtInt(preflight?.estimatedSends)} profiles?` : `Schedule “${form.name}” for ${new Date(sendAt).toLocaleString()}?`)) void schedule.run(); }}>
+              <Button variant="primary" loading={schedule.pending} disabled={blocked || laterInvalid} onClick={() => ask({ title: when === 'now' ? `Send “${form.name}” now?` : `Schedule “${form.name}”?`, body: when === 'now' ? `About ${fmtInt(preflight?.estimatedSends)} profiles will receive it. Suppression and consent are re-checked for every recipient at send time.` : `It will send at ${new Date(sendAt).toLocaleString()} to about ${fmtInt(preflight?.estimatedSends)} profiles.`, confirmLabel: when === 'now' ? 'Send now' : 'Schedule' }, () => void schedule.run())}>
                 {when === 'now' ? 'Send now' : 'Schedule'}
               </Button>
               {blocked && <span className="subtle">{!preflight ? 'Run preflight first.' : dirty ? 'Save and re-run preflight first.' : 'Resolve blocking issues first.'}</span>}
@@ -378,8 +396,11 @@ function TestSend({ brandId, campaignId }: { brandId: string; campaignId: string
   );
 }
 
-function StatusActions({ campaign, brandId, canApprove, onChange }: { campaign: Campaign; brandId: string; canApprove: boolean; onChange: (c: Campaign) => void }) {
+export function StatusActions({ campaign, brandId, canApprove, onChange }: { campaign: Campaign; brandId: string; canApprove: boolean; onChange: (c: Campaign) => void }) {
+  const { ask, dialog } = useConfirm();
+  const [lastAction, setLastAction] = useState<string | null>(null);
   const act = useMutation(async (action: 'approve' | 'pause' | 'resume' | 'cancel') => {
+    setLastAction(action);
     const c = await api.post<Campaign>(bp(brandId, `/campaigns/${campaign.id}/${action}`));
     onChange(c && c.id ? c : { ...campaign, status: action === 'approve' ? 'scheduled' : action === 'pause' ? 'paused' : action === 'resume' ? 'sending' : 'cancelled' });
     return c;
@@ -387,9 +408,10 @@ function StatusActions({ campaign, brandId, canApprove, onChange }: { campaign: 
   const s = campaign.status;
   return (
     <div className="stack-sm">
+      {dialog}
       {s === 'pending_approval' && (
         <Alert tone="warn" title="Awaiting approval"
-          actions={canApprove ? <Button variant="primary" loading={act.pending} onClick={() => { if (confirm('Approve and schedule this campaign? Real recipients will receive it.')) void act.run('approve'); }}>Approve &amp; schedule</Button> : undefined}>
+          actions={canApprove ? <Button variant="primary" loading={act.pending} onClick={() => ask({ title: 'Approve and schedule this campaign?', body: 'Real recipients will receive it.', confirmLabel: 'Approve & schedule' }, () => void act.run('approve'))}>Approve &amp; schedule</Button> : undefined}>
           This campaign was scheduled by an API key or agent without send permission. A human with send permission must approve it.
           {!canApprove && ' You don’t have permission to approve.'}
         </Alert>
@@ -397,10 +419,14 @@ function StatusActions({ campaign, brandId, canApprove, onChange }: { campaign: 
       <div className="row">
         {(s === 'scheduled' || s === 'sending') && <Button loading={act.pending} onClick={() => void act.run('pause')}>Pause</Button>}
         {s === 'paused' && <Button variant="primary" loading={act.pending} onClick={() => void act.run('resume')}>Resume</Button>}
-        {['scheduled', 'sending', 'paused', 'pending_approval'].includes(s) && <Button variant="danger" loading={act.pending} onClick={() => { if (confirm('Cancel this campaign? Recipients not yet sent to will not receive it. This cannot be undone.')) void act.run('cancel'); }}>Cancel campaign</Button>}
+        {['scheduled', 'sending', 'paused', 'pending_approval'].includes(s) && <Button variant="danger" loading={act.pending} onClick={() => ask({ title: 'Cancel this campaign?', body: 'Recipients not yet sent to will not receive it. This cannot be undone.', tone: 'danger', confirmLabel: 'Cancel campaign' }, () => void act.run('cancel'))}>Cancel campaign</Button>}
         <InfoTip>Pausing stops further sends immediately; messages already handed to the mail provider cannot be recalled.</InfoTip>
       </div>
-      <ErrorBanner error={act.error} title="Action failed" />
+      <ErrorBanner error={act.errorObj instanceof ApiError && act.errorObj.status === 403
+        ? (lastAction === 'cancel' || lastAction === 'approve'
+          ? `${lastAction === 'cancel' ? 'Cancelling' : 'Approving'} a campaign needs send permission (campaigns:send). Ask a marketer, admin or owner. (${act.error})`
+          : `You don’t have permission to do that. (${act.error})`)
+        : act.error} title={lastAction ? `Couldn’t ${lastAction} the campaign` : 'Action failed'} />
     </div>
   );
 }

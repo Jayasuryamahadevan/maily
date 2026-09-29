@@ -27,7 +27,7 @@ export async function migrate(connectionString: string, log = console.log): Prom
         log(`applied ${f}`);
       } catch (e) {
         await c.query('ROLLBACK');
-        throw new Error(`Migration ${f} failed: ${(e as Error).message}`);
+        throw new Error(`Migration ${f} failed: ${(e as Error).message}`, { cause: e });
       }
     }
   } finally {

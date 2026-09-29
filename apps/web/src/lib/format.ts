@@ -93,3 +93,13 @@ export function downloadJson(filename: string, data: unknown) {
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+
+/** 90 → "1m 30s", 7300 → "2h 1m", 200000 → "2d 7h". */
+export function fmtDuration(seconds: number | null | undefined): string {
+  if (!isNum(seconds)) return DASH;
+  const s = Math.max(0, Math.round(seconds));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+  return `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`;
+}

@@ -33,5 +33,6 @@ export async function resolveContext(client: RelayClient, brandIdHint?: string):
       ? `Brand ${brandIdHint} is not accessible to this user.`
       : 'Set RELAY_BRAND_ID: this user can access several brands.');
   }
-  return { brandId: brand.id, scopes: ROLE_SCOPES[brand.role].filter((s) => AGENT_DEFAULT_SCOPES.includes(s)), actor: `user:${p.userId}`, whoami };
+  const roleScopes = brand.role ? ROLE_SCOPES[brand.role] : [];
+  return { brandId: brand.id, scopes: roleScopes.filter((s) => AGENT_DEFAULT_SCOPES.includes(s)), actor: `user:${p.userId}`, whoami };
 }
