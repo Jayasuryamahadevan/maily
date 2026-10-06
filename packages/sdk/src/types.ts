@@ -7,9 +7,10 @@
  */
 import type {
   Check, ConsentState, FlowDefinition, PropertyFilter, Role, SegmentGroup, SkipReason, BreakerVerdict, MarketingOperatingBrief,
+  Opportunity, OpportunityKey, OpportunityReport,
 } from '@relay/core';
 
-export type { Check, FlowDefinition, SegmentGroup, SkipReason, Role, ConsentState, MarketingOperatingBrief };
+export type { Check, FlowDefinition, SegmentGroup, SkipReason, Role, ConsentState, MarketingOperatingBrief, Opportunity, OpportunityKey };
 
 // ---------- conventions ----------
 
@@ -453,3 +454,36 @@ export interface AuditEntry { id: string; at: Iso; actor: AuditActor; action: st
 export interface AuditQuery extends PageParams { action?: string; actorType?: 'user' | 'agent' | 'api_key' | 'system' | 'staff' }
 
 export type { PropertyFilter };
+
+// ---------- revenue opportunities ----------
+
+export interface OpportunityDismissal { reason: 'not_relevant' | 'handled_elsewhere' | 'later'; note: string | null; dismissedBy: string; dismissedAt: Iso; until: Iso | null }
+export type PresentedOpportunity = Opportunity & { dismissal: OpportunityDismissal | null };
+export interface OpportunitiesResponse {
+  status: 'ready' | 'computing' | 'empty';
+  computedAt: Iso | null;
+  stale: boolean;
+  refreshing: boolean;
+  /** The planning-scenario rates behind every estimate. */
+  scenarios: { key: OpportunityKey; rate: number; description: string }[];
+  report: (Omit<OpportunityReport, 'opportunities' | 'totals'> & {
+    totals: OpportunityReport['totals'] & { dismissed: number };
+    opportunities: PresentedOpportunity[];
+  }) | null;
+}
+export interface OpportunityHistoryPoint {
+  day: string;
+  computedAt: Iso;
+  totals: OpportunityReport['totals'];
+  byKey: Partial<Record<OpportunityKey, { state: string; estimate: number | null; realized: number | null; valueAtStake: number | null }>>;
+}
+export interface OrgOpportunityRow {
+  brand: { id: string; name: string };
+  currency: string;
+  computedAt: Iso | null;
+  openEstimate: number | null;
+  realized: number | null;
+  open: number | null;
+  covered: number | null;
+  top: { key: OpportunityKey; title: string; category: string; estimate: number | null; valueAtStake: number | null }[];
+}

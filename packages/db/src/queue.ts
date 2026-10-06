@@ -140,9 +140,19 @@ export async function fail(db: Pick<Db, 'query'>, job: Job, err: unknown, retryA
   return (r.rowCount ?? 0) > 0 ? 'retry' : 'stale';
 }
 
-/** Returns expired leases (crashed workers) to the queue. */
+/**
+ * Returns expired leases (crashed workers) to the queue. A job whose every attempt ended with a
+ * lost lease (it crashes or stalls its worker) is dead-lettered at max_attempts instead of being
+ * retried forever, since fail() never runs for it.
+ */
 export async function reapExpired(db: Db): Promise<number> {
-  const r = await db.query(`UPDATE jobs SET status = 'queued', locked_until = NULL WHERE status = 'running' AND locked_until < now()`);
+  const r = await db.query(
+    `UPDATE jobs SET locked_until = NULL,
+       status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END,
+       finished_at = CASE WHEN attempts >= max_attempts THEN now() ELSE finished_at END,
+       last_error = CASE WHEN attempts >= max_attempts
+         THEN 'lease expired on every attempt (worker crashed or stalled while running it)' ELSE last_error END
+     WHERE status = 'running' AND locked_until < now()`);
   return r.rowCount ?? 0;
 }
 

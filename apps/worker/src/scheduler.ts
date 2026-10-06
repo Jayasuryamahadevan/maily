@@ -7,6 +7,8 @@ import { many, enqueue, reapExpired, evaluateSegmentsForProfiles, pruneLimitStat
 import type { Ctx } from './context.js';
 import { enqueueDeferredRetries } from './campaigns.js';
 import { pendingWebhooks } from './feedback.js';
+import { deleteExpiredExportFiles } from './exports.js';
+import { OPPORTUNITY_SNAPSHOT_RETENTION_DAYS, enqueueStaleOpportunitySnapshots } from './opportunities.js';
 
 interface Task { name: string; everyMs: number; run: (ctx: Ctx) => Promise<unknown> }
 
@@ -100,19 +102,105 @@ export const TASKS: Task[] = [
       void await ctx.db.query(`SELECT relay_ensure_event_partition((date_trunc('month', now()) + make_interval(months => m))::date) FROM generate_series(0, 3) m`),
   },
   {
-    name: 'retention', everyMs: 24 * 3_600_000, run: async (ctx) => {
-      await ctx.db.query(`DELETE FROM jobs WHERE status = 'done' AND finished_at < now() - interval '3 days'`);
-      await ctx.db.query(`DELETE FROM inbound_webhooks WHERE status IN ('processed','ignored') AND processed_at < now() - interval '14 days'`);
-      await ctx.db.query(`DELETE FROM sessions WHERE expires_at < now()`);
-      await ctx.db.query(`DELETE FROM login_tokens WHERE expires_at < now() - interval '1 day'`);
-      await ctx.db.query(`DELETE FROM idempotency_keys WHERE created_at < now() - interval '2 days'`);
-      await ctx.db.query(`DELETE FROM webauthn_challenges WHERE expires_at < now()`);
-      await ctx.db.query(`DELETE FROM oauth_states WHERE expires_at < now()`);
-      await ctx.db.query(`DELETE FROM profile_imports WHERE expires_at < now() AND status IN ('draft','completed','failed','cancelled')`);
-      await pruneLimitState(ctx.db.pool);
-    },
+    // Secrets and personal data that must not outlive their purpose by a day: sign-in and
+    // double-opt-in links inside sent platform-email jobs, and erased people's addresses in the
+    // proof-of-erasure records (kept as a hash plus the request outcome).
+    name: 'scrub-secrets', everyMs: 10 * 60_000, run: (ctx) => scrubSecrets(ctx, `interval '1 hour'`),
   },
+  // Restart-safe: only brands whose latest snapshot is stale are enqueued, deduplicated per brand.
+  { name: 'revenue-opportunities', everyMs: 3_600_000, run: (ctx) => enqueueStaleOpportunitySnapshots(ctx) },
+  { name: 'retention', everyMs: 24 * 3_600_000, run: (ctx) => runRetention(ctx) },
 ];
+
+/**
+ * Retention windows (documented in docs/OPERATIONS.md "Data retention"). Every sweep is idempotent
+ * and works in bounded batches, so it is safe in every worker replica and after a long outage.
+ */
+export const RETENTION = {
+  doneJobsDays: 3,
+  deadJobsDays: 30,
+  webhookPayloadDays: 3,
+  webhookRowDays: 14,
+  failedWebhookDays: 30,
+  unconfirmedFormSubmissionDays: 30,
+  idempotencyKeyDays: 2,
+  closedPrivacyRequestDays: 30,
+} as const;
+
+const BATCH = 5000;
+
+/** Runs a `… LIMIT ${BATCH}`-bounded statement until it touches fewer rows than a batch. */
+async function inBatches(ctx: Ctx, sql: string, params: unknown[] = [], maxBatches = 200): Promise<number> {
+  let total = 0;
+  for (let i = 0; i < maxBatches; i++) {
+    const n = (await ctx.db.query(sql, params)).rowCount ?? 0;
+    total += n;
+    if (n < BATCH) break;
+  }
+  return total;
+}
+
+/** By physical row id, for tables without a single-column key (and to keep each batch's lock short). */
+const byCtid = (table: string, where: string) =>
+  `DELETE FROM ${table} WHERE ctid = ANY(ARRAY(SELECT ctid FROM ${table} WHERE ${where} LIMIT ${BATCH}))`;
+
+/** `recent` bounds the scan for the frequent pass; the daily pass covers everything. */
+export async function scrubSecrets(ctx: Ctx, recent: string | null) {
+  await inBatches(ctx,
+    `UPDATE jobs SET payload = '{}'::jsonb WHERE id IN (
+       SELECT id FROM jobs WHERE status IN ('done','dead') AND kind = 'platform.email' AND payload <> '{}'::jsonb
+         ${recent ? `AND finished_at > now() - ${recent} - interval '30 minutes'` : ''}
+         AND (status = 'done' OR finished_at < now() - interval '1 day')
+       LIMIT ${BATCH})`);
+  await inBatches(ctx,
+    `UPDATE privacy_requests SET subject = jsonb_strip_nulls(jsonb_build_object(
+       'customer', jsonb_strip_nulls(jsonb_build_object(
+         'emailSha256', CASE WHEN subject #>> '{customer,email}' IS NOT NULL
+           THEN encode(sha256(convert_to(lower(btrim(subject #>> '{customer,email}')), 'UTF8')), 'hex') END,
+         'id', subject #> '{customer,id}')),
+       'profileId', subject -> 'profileId', 'shop', subject -> 'shop', 'minimized', true))
+     WHERE id IN (SELECT id FROM privacy_requests WHERE kind = 'erase' AND status = 'done' AND subject #> '{customer,email}' IS NOT NULL LIMIT ${BATCH})`);
+}
+
+export async function runRetention(ctx: Ctx) {
+  const R = RETENTION;
+  await inBatches(ctx, `DELETE FROM jobs WHERE id IN (SELECT id FROM jobs WHERE status = 'done' AND finished_at < now() - make_interval(days => ${R.doneJobsDays}) LIMIT ${BATCH})`);
+  await inBatches(ctx, `DELETE FROM jobs WHERE id IN (SELECT id FROM jobs WHERE status = 'dead' AND finished_at < now() - make_interval(days => ${R.deadJobsDays}) LIMIT ${BATCH})`);
+  await scrubSecrets(ctx, null);
+  // Raw webhook bodies carry customer PII. Processed ones are only kept long enough to investigate;
+  // the row (with the payload hash Shopify replays are deduplicated on) outlives Shopify's 72 h
+  // retry window. Rows that failed processing are kept a little longer for diagnosis.
+  await inBatches(ctx,
+    `UPDATE inbound_webhooks SET payload = jsonb_build_object('redacted', 'retention') WHERE id IN (
+       SELECT id FROM inbound_webhooks WHERE status IN ('processed','ignored') AND processed_at < now() - make_interval(days => ${R.webhookPayloadDays})
+         AND NOT payload ? 'redacted' LIMIT ${BATCH})`);
+  await inBatches(ctx, `DELETE FROM inbound_webhooks WHERE id IN (SELECT id FROM inbound_webhooks WHERE status IN ('processed','ignored') AND processed_at < now() - make_interval(days => ${R.webhookRowDays}) LIMIT ${BATCH})`);
+  await inBatches(ctx, `DELETE FROM inbound_webhooks WHERE id IN (SELECT id FROM inbound_webhooks WHERE status = 'error' AND received_at < now() - make_interval(days => ${R.failedWebhookDays}) LIMIT ${BATCH})`);
+  await inBatches(ctx, byCtid('sessions', `expires_at < now()`));
+  await inBatches(ctx, byCtid('login_tokens', `expires_at < now() - interval '1 day'`));
+  await inBatches(ctx, byCtid('idempotency_keys', `created_at < now() - make_interval(days => ${R.idempotencyKeyDays})`));
+  await inBatches(ctx, byCtid('webauthn_challenges', `expires_at < now()`));
+  await inBatches(ctx, byCtid('oauth_states', `expires_at < now()`));
+  // Uploaded CSVs are sensitive: an import whose job never ran (e.g. dead-lettered) loses its source too.
+  await ctx.db.query(
+    `UPDATE profile_imports SET status = 'failed', error = 'Upload expired before processing', source_csv = NULL, source_bytes = 0, completed_at = now()
+     WHERE status IN ('queued','running') AND expires_at < now() - interval '1 day'`);
+  await ctx.db.query(`DELETE FROM profile_imports WHERE expires_at < now() AND status IN ('draft','completed','failed','cancelled')`);
+  // Bot/rate rejections and never-confirmed double opt-ins are not consent evidence (confirmation
+  // links expire after 7 days); they only hold addresses and IPs of people who never subscribed.
+  await inBatches(ctx, `DELETE FROM form_submissions WHERE id IN (SELECT id FROM form_submissions WHERE status <> 'confirmed'
+    AND created_at < now() - make_interval(days => ${R.unconfirmedFormSubmissionDays}) LIMIT ${BATCH})`);
+  // Data-request exports name their subject; once the request is closed and its file expired, forget who.
+  await ctx.db.query(
+    `UPDATE privacy_requests SET subject = jsonb_build_object('minimized', true, 'customer', jsonb_strip_nulls(jsonb_build_object('id', subject #> '{customer,id}')))
+     WHERE kind = 'export' AND status = 'done' AND completed_at < now() - make_interval(days => ${R.closedPrivacyRequestDays})
+       AND subject #> '{customer,email}' IS NOT NULL`);
+  for (let i = 0; i < 100 && (await deleteExpiredExportFiles(ctx)) > 0; i++);
+  await ctx.db.query(`UPDATE exports SET params = jsonb_build_object('redacted', true) WHERE kind = 'person' AND expired_at IS NOT NULL AND file_path IS NULL AND params <> jsonb_build_object('redacted', true)`);
+  await inBatches(ctx, `DELETE FROM opportunity_snapshots WHERE id IN (SELECT id FROM opportunity_snapshots
+    WHERE computed_at < now() - make_interval(days => ${OPPORTUNITY_SNAPSHOT_RETENTION_DAYS}) LIMIT ${BATCH})`);
+  await pruneLimitState(ctx.db.pool);
+}
 
 export function startScheduler(ctx: Ctx, signal: AbortSignal) {
   const timers: NodeJS.Timeout[] = [];

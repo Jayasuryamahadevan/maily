@@ -67,6 +67,11 @@ export function installErrorHandler(app: FastifyInstance) {
     if (typeof err.status === 'number' && err.status >= 400 && err.status < 500) {
       return reply.status(err.status).send({ error: { code: 'invalid_request', message: err.message } });
     }
+    // Fastify's own transport errors (body too large, unsupported media type, malformed JSON, …).
+    if (typeof err.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 500) {
+      const code = err.statusCode === 413 ? 'payload_too_large' : err.statusCode === 415 ? 'unsupported_media_type' : 'invalid_request';
+      return reply.status(err.statusCode).send({ error: { code, message: err.message } });
+    }
     // Postgres constraint violations are client errors, not 500s.
     if (err.code === '23505') return reply.status(409).send({ error: { code: 'conflict', message: 'Already exists' } });
     if (err.code === '23503') return reply.status(422).send({ error: { code: 'invalid_request', message: 'Referenced resource does not exist' } });
@@ -76,6 +81,11 @@ export function installErrorHandler(app: FastifyInstance) {
     req.log.error({ err }, 'unhandled error');
     return reply.status(500).send({ error: { code: 'internal', message: 'Internal error', requestId: req.id } });
   });
+}
+
+/** Unknown routes answer in the API's error shape, without echoing the (possibly token-bearing) URL. */
+export function installNotFoundHandler(app: FastifyInstance) {
+  app.setNotFoundHandler((_req, reply) => reply.status(404).send({ error: { code: 'not_found', message: 'Not found' } }));
 }
 
 export function cursorPage<T extends Record<string, any>>(rows: T[], limit: number, key: (r: T) => string) {

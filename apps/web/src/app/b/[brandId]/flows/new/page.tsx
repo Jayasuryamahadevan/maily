@@ -1,7 +1,7 @@
 'use client';
 import Link from 'next/link';
 import { useParams, useRouter } from 'next/navigation';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Button } from '@/components/ui/Button';
 import { PageHeader } from '@/components/ui/Card';
 import { EmptyState, ErrorBanner, SkeletonCards } from '@/components/ui/Feedback';
@@ -25,6 +25,13 @@ export default function NewFlowPage() {
   const items = lib.data ? (Array.isArray(lib.data) ? lib.data : lib.data.data ?? []) : undefined;
   const [blankName, setBlankName] = useState('Untitled flow');
   const [pendingId, setPendingId] = useState<string | null>(null);
+  // `?library=<id>` (from an opportunity) highlights that template.
+  const [focusId, setFocusId] = useState<string | null>(null);
+  useEffect(() => { setFocusId(new URLSearchParams(window.location.search).get('library')); }, []);
+  const libraryLoaded = items !== undefined;
+  useEffect(() => {
+    if (focusId && libraryLoaded) document.getElementById(`lib-${focusId}`)?.scrollIntoView({ block: 'center' });
+  }, [focusId, libraryLoaded]);
 
   const create = useMutation(async (name: string, definition: FlowDefinition, templates?: unknown[]) => {
     const r = templates && templates.length
@@ -67,7 +74,8 @@ export default function NewFlowPage() {
                   const nodes = it.definition ? Object.values(it.definition.nodes ?? {}) : [];
                   const emails = nodes.filter((n) => n.type === 'send_email').length;
                   return (
-                    <li key={it.id} className="card gallery-card">
+                    <li key={it.id} id={`lib-${it.id}`} className="card gallery-card" aria-current={focusId === it.id ? 'true' : undefined}
+                      style={focusId === it.id ? { outline: '2px solid var(--accent, currentColor)', outlineOffset: 2 } : undefined}>
                       <h3>{it.name}</h3>
                       <p>{it.description ?? 'No description.'}</p>
                       <div className="subtle">{triggerSummary(it.definition?.trigger, ctx)}</div>

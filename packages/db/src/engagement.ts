@@ -68,12 +68,12 @@ export async function recordMessageEvent(q: Queryable, e: MessageEventInput): Pr
 
   switch (e.type) {
     case 'delivered':
-      await q.query(`UPDATE messages SET status = 'delivered' WHERE id = $1 AND status IN ('sent')`, [msg.id]);
+      await q.query(`UPDATE messages SET status = 'delivered' WHERE brand_id = $1 AND id = $2 AND status IN ('sent')`, [e.brandId, msg.id]);
       await bumpDaily(q, e.brandId, email, 'delivered', at);
       break;
     case 'bounce':
     case 'reject': {
-      await q.query(`UPDATE messages SET status = 'bounced' WHERE id = $1`, [msg.id]);
+      await q.query(`UPDATE messages SET status = 'bounced' WHERE brand_id = $1 AND id = $2`, [e.brandId, msg.id]);
       const d = detail as { class: string; suppress: boolean };
       if (d.class === 'hard') {
         await bumpDaily(q, e.brandId, email, 'hard_bounces', at);
@@ -88,7 +88,7 @@ export async function recordMessageEvent(q: Queryable, e: MessageEventInput): Pr
       break;
     }
     case 'complaint':
-      await q.query(`UPDATE messages SET status = 'complained' WHERE id = $1`, [msg.id]);
+      await q.query(`UPDATE messages SET status = 'complained' WHERE brand_id = $1 AND id = $2`, [e.brandId, msg.id]);
       await bumpDaily(q, e.brandId, email, 'complaints', at);
       if (email) await suppress(q, e.brandId, email, 'complaint', { source: 'feedback', messageId: msg.id });
       await unsubscribeProfile(q, e.brandId, msg.profile_id, 'complaint', msg.id);

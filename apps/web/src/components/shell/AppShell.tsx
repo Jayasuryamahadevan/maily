@@ -6,7 +6,7 @@ import { useSession } from '@/lib/session';
 import { BrandSwitcher } from './BrandSwitcher';
 
 export type NavIconName =
-  | 'overview' | 'profiles' | 'segments' | 'forms' | 'campaigns' | 'flows' | 'templates'
+  | 'overview' | 'opportunities' | 'profiles' | 'segments' | 'lists' | 'forms' | 'campaigns' | 'flows' | 'templates'
   | 'deliverability' | 'reports' | 'integrations' | 'settings' | 'organization' | 'billing'
   | 'portfolio' | 'review' | 'queues' | 'webhooks';
 
@@ -22,6 +22,8 @@ function NavIcon({ name }: { name: NavIconName }) {
     case 'overview': paths = <><rect x="3.5" y="3.5" width="6.5" height="6.5" rx="1" /><rect x="14" y="3.5" width="6.5" height="6.5" rx="1" /><rect x="3.5" y="14" width="6.5" height="6.5" rx="1" /><rect x="14" y="14" width="6.5" height="6.5" rx="1" /></>; break;
     case 'profiles': paths = <><circle cx="9" cy="8" r="3" /><path d="M3.5 20c.6-3.3 2.5-5 5.5-5s4.9 1.7 5.5 5" /><path d="M16 5.5a3 3 0 0 1 0 5" /><path d="M17 15c2 0 3.3 1.4 3.8 3.6" /></>; break;
     case 'segments': paths = <><circle cx="7" cy="7" r="2.5" /><circle cx="17" cy="7" r="2.5" /><circle cx="12" cy="17" r="2.5" /><path d="m9 8.5 2 5.8m4-5.8-2 5.8" /></>; break;
+    case 'opportunities': paths = <><circle cx="12" cy="12" r="8" /><circle cx="12" cy="12" r="4.5" /><circle cx="12" cy="12" r="1" fill="currentColor" /><path d="m15.5 8.5 4-4M17 4.5h2.5V7" /></>; break;
+    case 'lists': paths = <><path d="M9 6.5h11M9 12h11M9 17.5h11" /><path d="m3.5 6.5 1 1 2-2M3.5 12l1 1 2-2M3.5 17.5l1 1 2-2" /></>; break;
     case 'forms': paths = <><path d="M6 3.5h8l4 4V20a.5.5 0 0 1-.5.5h-11A.5.5 0 0 1 6 20z" /><path d="M14 3.5V8h4M9 12h6M9 16h4" /></>; break;
     case 'campaigns': paths = <><path d="M4 6.5h16v11H4z" /><path d="m4.5 7 7.5 6 7.5-6" /></>; break;
     case 'flows': paths = <><circle cx="6" cy="5.5" r="2" /><circle cx="18" cy="18.5" r="2" /><circle cx="18" cy="10" r="2" /><path d="M8 5.5h3a3 3 0 0 1 3 3v2a3 3 0 0 0 3 3h1M14 10h2" /></>; break;

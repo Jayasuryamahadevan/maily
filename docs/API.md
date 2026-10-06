@@ -11,7 +11,8 @@ Machine-readable spec: `GET /openapi.json`.
   - Server/agent: `Authorization: Bearer rk_live_<id>_<secret>`. A key is bound to one brand and a scope list.
 - **Tenancy:** brand-scoped routes are `/v1/brands/:brandId/...`. A principal may only reach brands it's a member of (or the key's brand).
 - **Idempotency:** any authenticated POST may send `Idempotency-Key` (8–255 chars of `[A-Za-z0-9_-]`, e.g. a UUID). A replay returns the first response with header `Idempotent-Replayed: true`; the same key with a different body, or while the first request is still running, → 409. Successful responses and deterministic validation errors (400/422) are replayed; authorization, conflict, rate-limit, and 5xx responses release the key so the client can retry. Keys are per principal and kept 2 days.
-- **Errors:** `{ "error": { "code": "invalid_request" | "not_found" | "forbidden" | "conflict" | "unauthorized" | "rate_limited" | "blocked", "message": "...", "details"?: any } }`
+- **Errors:** `{ "error": { "code": "invalid_request" | "not_found" | "forbidden" | "conflict" | "unauthorized" | "rate_limited" | "blocked" | "payload_too_large" | "unsupported_media_type", "message": "...", "details"?: any } }`. Every response carries an `x-request-id` (server-generated; quote it in support requests); a `500` also returns it as `error.requestId`.
+- **Body size:** request bodies are limited to 1 MiB (`HTTP_BODY_LIMIT_BYTES`) except template create/update/render and event batches (4 MiB), and CSV upload and flow import (21 MiB). A larger body → `413 payload_too_large`.
 - **Lists:** `{ "data": [...], "nextCursor": string | null }`, with query `?limit=50&cursor=...`.
 - **Timestamps:** ISO-8601 UTC strings.
 - **Rate limits:** 600 requests/min per principal by default. Each IP may make 30 failed bearer authentications per 5 minutes; after that, unknown or malformed keys get `429` (valid keys still work); public endpoints are limited per IP. A response includes `RateLimit-Limit`, `RateLimit-Remaining`, and `RateLimit-Reset`; a `429` also includes `Retry-After`. Stricter routes document their own cap.
@@ -31,7 +32,7 @@ Machine-readable spec: `GET /openapi.json`.
 | POST | `/v1/auth/mfa/totp/setup` | `{ currentCode? }` | `{ otpauthUrl, secret }`. When TOTP is already enabled, `currentCode` is required (403 `mfa_code_required` otherwise). The new secret stays pending, and the existing factor keeps protecting the account until `/enable` confirms it. |
 | POST | `/v1/auth/mfa/totp/enable` | `{ code }` | `{ ok: true }` |
 | POST | `/v1/auth/mfa/totp/disable` | `{ code }` | `{ ok: true }`: requires a current code; audited |
-| POST | `/v1/auth/mfa/totp/verify` | `{ code }` | `{ ok: true }` (marks the session MFA-passed) |
+| POST | `/v1/auth/mfa/totp/verify` | `{ code }` | `{ ok: true }` (marks the session MFA-passed). Every TOTP code is single-use: a code (time step) already accepted by any TOTP endpoint is rejected as incorrect. |
 
 ```ts
 type Whoami = {
@@ -215,7 +216,7 @@ type CampaignReport = { recipients; sent; skipped: Record<SkipReason, number>; d
 | GET | `/v1/brands/:b/billing/usage` | `{ period, messagedProfiles, forecast }` |
 | POST | `/v1/brands/:b/exports` | `{ kind: 'profiles' \| 'messages' \| 'events' \| 'full' }` → `Export` |
 | GET | `/v1/brands/:b/exports` | recent exports for the brand |
-| GET | `/v1/brands/:b/exports/:id` / `/download` | status `pending \| running \| ready \| failed`; download streams CSV / NDJSON as an attachment. At most 3 pending exports per brand (429 `too_many_exports`) |
+| GET | `/v1/brands/:b/exports/:id` / `/download` | status `pending \| running \| ready \| failed`; download streams CSV / NDJSON as an attachment. At most 3 pending exports per brand (429 `too_many_exports`). Files hold personal data: a ready export has `expiresAt` (7 days) after which its file is deleted, and a brand-wide export is withdrawn at once when a person in it is erased (`error` says which). |
 | GET | `/v1/brands/:b/audit?limit=&cursor=` | |
 
 ## Integrations

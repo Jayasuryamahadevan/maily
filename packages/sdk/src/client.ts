@@ -167,6 +167,9 @@ export class RelayClient {
   /** Brand-scoped resource groups. */
   brand(brandId: string): BrandClient { return new BrandClient(this, brandId); }
 
+  /** Revenue opportunities across an organization's brands you can see (session auth; agency view). */
+  orgOpportunities(orgId: string): Promise<{ data: T.OrgOpportunityRow[] }> { return this.get(`/v1/orgs/${enc(orgId)}/opportunities`); }
+
   /** Iterates all items of a paginated endpoint: `client.paginate((p) => brand.profiles.list(p))`. */
   paginate<I>(list: (p: T.PageParams) => Promise<T.Page<I>>, opts: { pageSize?: number; maxItems?: number } = {}) {
     return paginate<I>((cursor) => list({ limit: opts.pageSize ?? 50, cursor }), { maxItems: opts.maxItems });
@@ -223,6 +226,16 @@ export class BrandClient {
   /** Read-only cross-functional evidence; campaign preflight remains the final send gate. */
   readonly operations = {
     brief: () => this.c.get<T.MarketingOperatingBrief & { generatedAt: T.Iso }>(`${this.p}/operations/brief`),
+  };
+
+  /** Evidence-backed revenue opportunities (worker-computed snapshots). Advice only: acting on one means drafting a flow or campaign. */
+  readonly opportunities = {
+    get: () => this.c.get<T.OpportunitiesResponse>(`${this.p}/opportunities`),
+    refresh: () => this.c.post<{ queued: boolean; alreadyQueued: boolean }>(`${this.p}/opportunities/refresh`),
+    history: (q: Days = {}) => this.c.get<{ days: number; data: T.OpportunityHistoryPoint[] }>(`${this.p}/opportunities/history`, q as Q),
+    dismiss: (key: T.OpportunityKey, body: { reason: T.OpportunityDismissal['reason']; note?: string; days?: number }) =>
+      this.c.post<{ key: T.OpportunityKey; dismissal: T.OpportunityDismissal }>(`${this.p}/opportunities/${enc(key)}/dismiss`, body),
+    restore: (key: T.OpportunityKey) => this.c.del<{ key: T.OpportunityKey; restored: boolean }>(`${this.p}/opportunities/${enc(key)}/dismiss`),
   };
 
   readonly profiles = {

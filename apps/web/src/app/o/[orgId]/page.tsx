@@ -12,6 +12,7 @@ import { Kpi } from '@/components/ui/Kpi';
 import { Badge, SendStatusPill } from '@/components/ui/Status';
 import { CreateBrandForm } from '@/components/org/CreateBrandForm';
 import { PortfolioTable } from '@/components/org/PortfolioTable';
+import { OrgOpportunities } from '@/components/org/OrgOpportunities';
 import { isForbidden, useApi } from '@/lib/hooks';
 import { roleAtLeast, useSession } from '@/lib/session';
 import { useToast } from '@/lib/toast';
@@ -98,6 +99,8 @@ export default function PortfolioPage() {
               </Card>
             </div>
           )}
+
+          <OrgOpportunities orgId={orgId} />
 
           <Card title="Brands" pad={false}>
             <Loadable state={q} skeleton={<div className="card-body"><SkeletonRows rows={6} /></div>}

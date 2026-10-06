@@ -13,3 +13,4 @@ export * from './flows.js';
 export * from './breaker.js';
 export * from './subscription-topics.js';
 export * from './analytics.js';
+export * from './opportunities.js';

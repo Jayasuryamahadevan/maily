@@ -200,6 +200,32 @@ describe('tool calls (MCP round trip)', () => {
     expect(calls).toEqual([expect.objectContaining({ method: 'GET', path: `${B}/operations/brief` })]);
   });
 
+  it('reads revenue opportunities and labels scenarios as planning arithmetic', async () => {
+    const { client, calls } = await connect(AGENT_DEFAULT_SCOPES, {
+      [`GET ${B}/opportunities`]: {
+        status: 'ready', computedAt: '2026-10-06T08:00:00.000Z', stale: false, refreshing: false, scenarios: [],
+        report: {
+          windowDays: 30, currency: 'USD', totals: { openEstimate: 3000, realized: 1200, open: 1, covered: 1, dismissed: 0 },
+          opportunities: [
+            { key: 'abandoned_checkout', category: 'revenue', state: 'open', title: 'Recover abandoned checkouts', summary: '500 checkouts from subscribers ended without an order in the last 30 days.',
+              evidence: [], valueAtStake: { amount: 60000, currency: 'USD' }, estimate: { amount: 3000, currency: 'USD', rate: 0.05, basis: 'x', formula: 'abandoned checkout value × 5%' },
+              realized: null, coveredBy: [], action: { kind: 'install_flow', label: 'Draft abandoned-checkout flow', href: '/flows/new?library=abandoned-cart', libraryId: 'abandoned-cart' }, dismissal: null },
+            { key: 'welcome', category: 'revenue', state: 'covered', title: 'Welcome new subscribers', summary: '800 people subscribed.', evidence: [], valueAtStake: null, estimate: null,
+              realized: { amount: 1200, currency: 'USD', orders: 15, windowDays: 30 }, coveredBy: [{ id: 'f1', name: 'Welcome' }], action: null, dismissal: null },
+          ],
+        },
+      },
+    });
+    const r = await client.callTool({ name: 'revenue_opportunities', arguments: {} });
+    expect(r.isError).toBeFalsy();
+    expect(text(r)).toContain('planning total USD 3,000/month');
+    expect(text(r)).toContain('scenario USD 3,000/month (abandoned checkout value × 5%)');
+    expect(text(r)).toContain('Next: draft library flow "abandoned-cart"');
+    expect(text(r)).toContain('realized USD 1,200 from 15 orders in 30 days');
+    expect(text(r)).toContain('not forecasts');
+    expect(calls).toEqual([expect.objectContaining({ method: 'GET', path: `${B}/opportunities` })]);
+  });
+
   it('create_flow_draft validates locally and returns advice', async () => {
     const { client, calls } = await connect(AGENT_DEFAULT_SCOPES, {
       [`POST ${B}/flows`]: ({ body }: { body: unknown }) => [201, { id: 'f9', name: (body as { name: string }).name, status: 'draft', definition: (body as { definition: unknown }).definition }],

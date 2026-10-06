@@ -21,6 +21,11 @@ export const REASONS: Record<string, ReasonInfo> = {
   holdout: { what: 'This profile is in the holdout group — no email by design, so Relay can measure true incremental lift.' },
   quiet_hours: { what: 'It was within the brand’s quiet hours in the recipient’s local time; the send was deferred, not dropped.' },
   daily_capacity: { what: 'The brand hit its daily send cap (warm-up or throttle); the send was deferred to the next window.' },
+  topic_unsubscribed: { what: 'The person opted out of this email’s subscription topic on their preferences page. Other topics can still reach them.', fix: (b) => <>Topics are managed in <Link href={`/b/${b}/settings/subscriptions`}>Settings → Subscriptions</Link>; a person’s own choice can only be changed by them.</> },
+  topic_unavailable: { what: 'The email’s subscription topic is archived or missing, so Relay could not confirm the person wants this category.', fix: (b) => <>Choose an active topic for the campaign or flow email, or restore the topic in <Link href={`/b/${b}/settings/subscriptions`}>Settings → Subscriptions</Link>.</> },
+  missing_profile: { what: 'The profile no longer existed when the message was decided (for example, it was erased or merged).' },
+  missing_template: { what: 'The template (or the pinned template version) could not be found when the message was decided.' },
+  missing_brand: { what: 'The brand could not be loaded when the message was decided.' },
 };
 
 export function reasonInfo(reason: string | null | undefined): ReasonInfo | null {

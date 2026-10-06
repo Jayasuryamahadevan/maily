@@ -121,17 +121,24 @@ export default async function authRoutes(app: FastifyInstance, ctx: AppCtx) {
   // ---------- TOTP ----------
   const totpState = (userId: string) => one(sys.pool,
     `SELECT totp_secret_sealed, totp_pending_secret_sealed, (totp_secret_sealed IS NOT NULL AND mfa_required) AS enabled FROM users WHERE id = $1`, [userId]);
-  const codeMatches = async (sealed: string | null, code: string) => {
+  /**
+   * A code is accepted once: its RFC 6238 time step must be newer than the last accepted one, and
+   * recording it is a compare-and-set, so two concurrent requests cannot both spend the same code.
+   */
+  const codeMatches = async (userId: string, sealed: string | null, code: string) => {
     if (!sealed) return false;
-    const r: any = await verify({ secret: await unseal(ctx.keys, sealed), token: code });
-    return r === true || r?.valid === true;
+    const r = await verify({ secret: await unseal(ctx.keys, sealed), token: code });
+    if (!r.valid || !('timeStep' in r)) return false;
+    const spent = await one(sys.pool,
+      `UPDATE users SET totp_last_step = $2 WHERE id = $1 AND (totp_last_step IS NULL OR totp_last_step < $2) RETURNING id`, [userId, r.timeStep]);
+    return !!spent;
   };
   /** Proof of the CURRENT factor, required to replace or remove an enrolled authenticator. */
   const requireCurrentCode = async (req: any, userId: string, code: string | undefined, action: string) => {
     const u = await totpState(userId);
     if (!u?.enabled) return;
     if (!code) throw new RelayError('mfa_code_required', 'Enter a current code from your authenticator app to change two-factor settings', 403);
-    if (!(await codeMatches(u.totp_secret_sealed, code))) {
+    if (!(await codeMatches(userId, u.totp_secret_sealed, code))) {
       await audit(sys.pool, { actor: `user:${userId}`, action: 'auth.mfa.change_denied', detail: { action, reason: 'incorrect_code' }, ip: req.ip });
       throw invalid('Incorrect code');
     }
@@ -155,7 +162,7 @@ export default async function authRoutes(app: FastifyInstance, ctx: AppCtx) {
   const checkTotp = async (userId: string, code: string) => {
     const u = await totpState(userId);
     if (!u?.totp_secret_sealed) throw invalid('TOTP is not set up');
-    return codeMatches(u.totp_secret_sealed, code);
+    return codeMatches(userId, u.totp_secret_sealed, code);
   };
 
   route(app, {
@@ -167,7 +174,7 @@ export default async function authRoutes(app: FastifyInstance, ctx: AppCtx) {
     // Legacy in-progress enrollments (secret written before pending secrets existed, never enabled).
     const candidate = u?.totp_pending_secret_sealed ?? (u && !u.enabled ? u.totp_secret_sealed : null);
     if (!candidate) throw invalid('Start TOTP setup first');
-    if (!(await codeMatches(candidate, req.parsed.body.code))) throw invalid('Incorrect code');
+    if (!(await codeMatches(p.userId, candidate, req.parsed.body.code))) throw invalid('Incorrect code');
     await sys.query(`UPDATE users SET totp_secret_sealed = $2, totp_pending_secret_sealed = NULL, mfa_required = true WHERE id = $1`, [p.userId, candidate]);
     await sys.query(`UPDATE sessions SET mfa_passed = true WHERE id = $1`, [p.sessionId]);
     await audit(sys.pool, { actor: `user:${p.userId}`, action: u!.enabled ? 'auth.mfa.reenrolled' : 'auth.mfa.enabled', ip: req.ip });

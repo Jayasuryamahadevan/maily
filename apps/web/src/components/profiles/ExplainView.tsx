@@ -2,50 +2,66 @@
 /**
  * The flagship "why" view: every message decision (with all checks), every flow run
  * (with its step trace) and every flow-entry rejection for one profile, newest first.
+ * The response is normalized in ./explain-model so this view renders what the API really returns.
  */
 import Link from 'next/link';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { CheckList } from '@/components/ui/Checks';
 import { Checkbox } from '@/components/ui/Field';
 import { EmptyState, ErrorBanner, SkeletonRows } from '@/components/ui/Feedback';
-import { Badge, StatusBadge } from '@/components/ui/Status';
+import { Badge, StatusBadge, type Tone } from '@/components/ui/Status';
+import { CopyButton } from '@/components/ui/CopyButton';
 import { bp } from '@/lib/api';
 import { fmtDateTime, fmtRelative, humanize } from '@/lib/format';
 import { useApi } from '@/lib/hooks';
-import type { EntryRejection, ExplainResponse, FlowRunTrace, FlowTraceStep, MessageDecision } from '@/lib/types';
 import { failingCheck, reasonInfo, rejectionText } from './reasons';
+import { normalizeExplain, type Decision, type Outcome, type Rejection, type Run, type Step } from './explain-model';
 
 type Item =
-  | { kind: 'decision'; at: string; d: MessageDecision }
-  | { kind: 'run'; at: string; r: FlowRunTrace }
-  | { kind: 'rejection'; at: string; x: EntryRejection };
+  | { kind: 'decision'; at: string | null; d: Decision }
+  | { kind: 'run'; at: string | null; r: Run }
+  | { kind: 'rejection'; at: string | null; x: Rejection };
 
 type Filter = 'all' | 'decision' | 'run' | 'rejection';
 
 const time = (s: string | null | undefined) => { const t = s ? new Date(s).getTime() : NaN; return Number.isNaN(t) ? 0 : t; };
 
+/** DOM id of a decision row, so other views can deep-link with `?tab=explain#message-<id>`. */
+export const messageAnchor = (messageId: string) => `message-${messageId}`;
+
 export function ExplainView({ brandId, profileId }: { brandId: string; profileId: string }) {
-  const q = useApi<ExplainResponse>(bp(brandId, `/profiles/${profileId}/explain`));
+  const q = useApi<unknown>(bp(brandId, `/profiles/${profileId}/explain`));
   const [filter, setFilter] = useState<Filter>('all');
   const [problemsOnly, setProblemsOnly] = useState(false);
+  const data = useMemo(() => (q.data === undefined ? undefined : normalizeExplain(q.data)), [q.data]);
 
   const items = useMemo<Item[]>(() => {
-    const d = q.data;
-    if (!d) return [];
+    if (!data) return [];
     const all: Item[] = [
-      ...(d.decisions ?? []).map((x) => ({ kind: 'decision' as const, at: x.at, d: x })),
-      ...(d.flowRuns ?? []).map((x) => ({ kind: 'run' as const, at: x.enteredAt, r: x })),
-      ...(d.entryRejections ?? []).map((x) => ({ kind: 'rejection' as const, at: x.at, x })),
+      ...data.decisions.map((x) => ({ kind: 'decision' as const, at: x.at, d: x })),
+      ...data.runs.map((x) => ({ kind: 'run' as const, at: x.startedAt, r: x })),
+      ...data.rejections.map((x) => ({ kind: 'rejection' as const, at: x.at, x })),
     ];
     return all.sort((a, b) => time(b.at) - time(a.at));
-  }, [q.data]);
+  }, [data]);
+
+  // Deep link from the timeline / reports: scroll to and highlight one decision once it renders.
+  const [target, setTarget] = useState<string | null>(null);
+  useEffect(() => {
+    if (!data || typeof window === 'undefined') return;
+    const id = window.location.hash.slice(1);
+    if (!id.startsWith('message-')) return;
+    setTarget(id);
+    const el = document.getElementById(id);
+    if (el) { el.scrollIntoView({ block: 'center' }); el.focus({ preventScroll: true }); }
+  }, [data]);
 
   const visible = items.filter((i) => {
     if (filter !== 'all' && i.kind !== filter) return false;
     if (!problemsOnly) return true;
     if (i.kind === 'decision') return i.d.outcome !== 'send';
     if (i.kind === 'rejection') return true;
-    return i.r.steps?.some((s) => s.decision && s.decision.outcome !== 'send') ?? false;
+    return i.r.status === 'failed' || i.r.steps.some((s) => s.outcome !== null && s.outcome !== 'send');
   });
 
   const counts = {
@@ -64,7 +80,7 @@ export function ExplainView({ brandId, profileId }: { brandId: string; profileId
         <span className="alert-icon" aria-hidden="true">i</span>
         <div>
           <strong>Every send, skip and deferral is a recorded decision.</strong> This is exactly what Relay decided for this person and why —
-          the checks are stored at decision time, not re-derived later.
+          the checks are stored at decision time, not re-derived later. The 50 most recent messages and 20 most recent flow runs are shown.
         </div>
       </div>
 
@@ -76,19 +92,19 @@ export function ExplainView({ brandId, profileId }: { brandId: string; profileId
             </button>
           ))}
         </div>
-        <Checkbox label="Only skipped / deferred / rejected" checked={problemsOnly} onChange={(e) => setProblemsOnly(e.target.checked)} />
+        <Checkbox label="Only skipped / deferred / failed / rejected" checked={problemsOnly} onChange={(e) => setProblemsOnly(e.target.checked)} />
       </div>
 
-      {q.error && !q.data && <ErrorBanner error={q.error} onRetry={q.reload} />}
-      {!q.data && !q.error && <SkeletonRows rows={6} label="Loading decisions" />}
-      {q.data && items.length === 0 && (
+      {q.error && !data && <ErrorBanner error={q.error} onRetry={q.reload} title="Couldn’t load decisions" />}
+      {!data && !q.error && <SkeletonRows rows={6} label="Loading decisions" />}
+      {data && items.length === 0 && (
         <EmptyState icon="?" title="Nothing to explain yet">No messages have been considered for this profile, and it has not entered or been rejected from any flow.</EmptyState>
       )}
-      {q.data && items.length > 0 && visible.length === 0 && <EmptyState icon="✓" title="Nothing matches this filter" />}
+      {data && items.length > 0 && visible.length === 0 && <EmptyState icon="✓" title="Nothing matches this filter" />}
       {visible.length > 0 && (
         <ol className="timeline" aria-label="Decision history, newest first">
           {visible.map((i, idx) =>
-            i.kind === 'decision' ? <DecisionItem key={`d-${i.d.messageId}-${idx}`} d={i.d} brandId={brandId} />
+            i.kind === 'decision' ? <DecisionItem key={`d-${i.d.messageId}-${idx}`} d={i.d} brandId={brandId} highlighted={target === messageAnchor(i.d.messageId)} />
               : i.kind === 'run' ? <RunItem key={`r-${i.r.id}`} r={i.r} brandId={brandId} />
                 : <RejectionItem key={`x-${idx}`} x={i.x} brandId={brandId} />)}
         </ol>
@@ -97,79 +113,102 @@ export function ExplainView({ brandId, profileId }: { brandId: string; profileId
   );
 }
 
-function sourceTitle(d: MessageDecision): string {
-  const s = d.source;
-  if (!s) return d.subject ?? 'Message';
-  if (s.type === 'flow') return [s.name ?? 'Flow', s.nodeLabel ?? s.nodeId].filter(Boolean).join(' › ');
-  return s.name ? `Campaign: ${s.name}` : 'Campaign';
-}
-
-const OUTCOME = {
-  send: { label: 'SENT', icon: '✓', tone: 'ok' as const, dot: 'ok' },
-  skip: { label: 'SKIPPED', icon: '⊘', tone: 'danger' as const, dot: 'danger' },
-  defer: { label: 'DEFERRED', icon: '◷', tone: 'warn' as const, dot: 'warn' },
+export const OUTCOME: Record<Outcome, { label: string; icon: string; tone: Tone; dot: string }> = {
+  send: { label: 'SENT', icon: '✓', tone: 'ok', dot: 'ok' },
+  skip: { label: 'SKIPPED', icon: '⊘', tone: 'danger', dot: 'danger' },
+  defer: { label: 'DEFERRED', icon: '◷', tone: 'warn', dot: 'warn' },
+  failed: { label: 'FAILED', icon: '✕', tone: 'danger', dot: 'danger' },
+  pending: { label: 'IN FLIGHT', icon: '…', tone: 'info', dot: 'info' },
 };
 
-function Time({ at }: { at: string | null | undefined }) {
-  return <time className="tl-time" dateTime={at ?? undefined} title={fmtDateTime(at)}>{fmtRelative(at)} · {fmtDateTime(at)}</time>;
+function sourceTitle(d: Decision): string {
+  const s = d.source;
+  if (s.type === 'flow') return [s.name ?? 'Flow', s.nodeId].filter(Boolean).join(' › ');
+  if (s.type === 'campaign') return s.name ? `Campaign: ${s.name}` : 'Campaign';
+  return d.subject ? `Test send: ${d.subject}` : 'Test send';
 }
 
-function DecisionItem({ d, brandId }: { d: MessageDecision; brandId: string }) {
-  const o = OUTCOME[d.outcome] ?? OUTCOME.skip;
+function sourceHref(d: Decision, brandId: string): string | null {
+  if (!d.source.id) return null;
+  return d.source.type === 'flow' ? `/b/${brandId}/flows/${d.source.id}` : d.source.type === 'campaign' ? `/b/${brandId}/campaigns/${d.source.id}` : null;
+}
+
+function Time({ at }: { at: string | null | undefined }) {
+  if (!at) return <span className="tl-time subtle">time not recorded</span>;
+  return <time className="tl-time" dateTime={at} title={fmtDateTime(at)}>{fmtRelative(at)} · {fmtDateTime(at)}</time>;
+}
+
+const FAILED_TEXT = 'The message passed every check but the email provider did not accept it, or the result was ambiguous. Ambiguous sends are never retried, so the person can’t receive a duplicate.';
+
+function DecisionItem({ d, brandId, highlighted }: { d: Decision; brandId: string; highlighted: boolean }) {
+  const o = OUTCOME[d.outcome];
   const failed = failingCheck(d.checks);
   const reason = d.reason ?? (failed?.name ?? null);
   const info = reasonInfo(reason);
   const detail = failed?.detail;
-  const href = d.source ? (d.source.type === 'flow' ? `/b/${brandId}/flows/${d.source.id}` : `/b/${brandId}/campaigns/${d.source.id}`) : null;
+  const href = sourceHref(d, brandId);
+  const problem = d.outcome === 'skip' || d.outcome === 'defer' || d.outcome === 'failed';
   return (
-    <li className="tl-item">
+    <li className="tl-item" id={d.messageId ? messageAnchor(d.messageId) : undefined} tabIndex={-1}
+      style={highlighted ? { outline: '2px solid var(--accent)', outlineOffset: 4, borderRadius: 6 } : undefined}>
       <span className={`tl-dot ${o.dot}`} aria-hidden="true">{o.icon}</span>
       <div className="tl-head">
         <span className="tl-title">
           {href ? <Link href={href}>{sourceTitle(d)}</Link> : sourceTitle(d)}
-          {' — '}{o.label}{d.outcome !== 'send' && reason ? `: ${reason}` : ''}
+          {' — '}{o.label}{problem && reason ? `: ${humanize(reason)}` : ''}
           {d.outcome === 'defer' && d.until ? ` until ${fmtDateTime(d.until)}` : ''}
         </span>
         <Badge tone={o.tone} icon={o.icon}>{o.label}</Badge>
-        {d.deliveryStatus && <StatusBadge status={d.deliveryStatus} />}
+        {d.status && d.outcome === 'send' && d.status !== 'sent' && <StatusBadge status={d.status} label={`Delivery: ${humanize(d.status)}`} />}
         <Time at={d.at} />
       </div>
       <div className="tl-body stack-sm">
-        {d.subject && d.source && <div className="subtle">Subject: “{d.subject}”</div>}
-        {d.outcome !== 'send' && (
+        {d.subject && d.source.type !== 'test' && <div className="subtle">Subject: “{d.subject}”</div>}
+        {problem && (
           <div className="card-subtle stack-sm" style={{ gap: 4 }}>
-            <div>{detail && <strong>({detail}) </strong>}{info?.what ?? `Relay did not send because the “${humanize(reason)}” check did not pass.`}</div>
+            <div>
+              {detail && <strong>({detail}) </strong>}
+              {d.outcome === 'failed'
+                ? (reason ? <>{FAILED_TEXT} <span className="subtle">Provider detail: {reason}</span></> : FAILED_TEXT)
+                : info?.what ?? `Relay did not send because the “${humanize(reason ?? 'unknown')}” check did not pass.`}
+            </div>
             {info?.fix && <div className="small"><strong>How to fix:</strong> {info.fix(brandId)}</div>}
           </div>
         )}
-        <details className="disclosure" open={d.outcome !== 'send'}>
-          <summary className="small">All {d.checks?.length ?? 0} checks, in the order they ran</summary>
+        {d.outcome === 'pending' && <div className="small muted">The worker has claimed this message and not finished deciding or sending yet.</div>}
+        <details className="disclosure" open={problem}>
+          <summary className="small">All {d.checks.length} checks, in the order they ran</summary>
           <CheckList checks={d.checks} label={`Checks for ${sourceTitle(d)}`} />
+          {d.messageId && (
+            <div className="row small subtle mt-2" style={{ gap: 6 }}>
+              Message ID <code className="break">{d.messageId}</code><CopyButton text={d.messageId} label="Copy ID" />
+            </div>
+          )}
         </details>
       </div>
     </li>
   );
 }
 
-const STEP_ICON: Record<string, string> = {
-  enter: '→', send: '✉', wait: '◷', wait_event: '⧗', goto: '↳', update: '✎', exit: '⇥', holdout: '◌', skip: '⊘',
+const STEP_ICON: Record<Step['kind'], string> = {
+  enter: '→', send: '✉', wait: '◷', wait_event: '⧗', goto: '↳', update: '✎', exit: '⇥', event: '⚡', hold: '❚❚', other: '•',
 };
 
-function stepLabel(s: FlowTraceStep): string {
+function stepLabel(s: Step): string {
+  if (s.note) return s.note;
   switch (s.kind) {
-    case 'wait': return `Waiting${s.until ? ` until ${fmtDateTime(s.until)}` : ''}`;
-    case 'wait_event': return `Waiting for event${s.until ? ` (timeout ${fmtDateTime(s.until)})` : ''}`;
-    case 'send': return s.decision ? `Email ${OUTCOME[s.decision.outcome]?.label.toLowerCase() ?? s.decision.outcome}${s.decision.reason ? `: ${s.decision.reason}` : ''}` : 'Send email';
+    case 'send': return s.outcome ? `Email ${OUTCOME[s.outcome].label.toLowerCase()}${s.reason ? `: ${humanize(s.reason)}` : ''}` : 'Send email';
     case 'update': return 'Updated profile';
     case 'goto': return 'Moved on';
     case 'exit': return 'Exited';
-    default: return humanize(s.kind);
+    default: return humanize(s.action);
   }
 }
 
-function RunItem({ r, brandId }: { r: FlowRunTrace; brandId: string }) {
-  const bad = r.steps?.some((s) => s.decision && s.decision.outcome === 'skip');
+function RunItem({ r, brandId }: { r: Run; brandId: string }) {
+  const bad = r.steps.some((s) => s.outcome === 'skip' || s.outcome === 'failed');
   const tone = r.status === 'failed' ? 'danger' : bad ? 'warn' : r.status === 'completed' ? 'ok' : 'info';
+  const ended = r.finishedAt;
   return (
     <li className="tl-item">
       <span className={`tl-dot ${tone}`} aria-hidden="true">⤳</span>
@@ -177,20 +216,20 @@ function RunItem({ r, brandId }: { r: FlowRunTrace; brandId: string }) {
         <span className="tl-title"><Link href={`/b/${brandId}/flows/${r.flowId}`}>{r.flowName ?? 'Flow'}</Link> — run {humanize(r.status).toLowerCase()}</span>
         <StatusBadge status={r.status} />
         {r.holdout && <Badge tone="accent" icon="◌" title="Held out: no emails sent by design, for lift measurement">Holdout</Badge>}
-        {r.flowVersion !== undefined && <span className="subtle">v{r.flowVersion}</span>}
-        <Time at={r.enteredAt} />
+        {r.flowVersion !== null && <span className="subtle">v{r.flowVersion}</span>}
+        <Time at={r.startedAt} />
       </div>
       <div className="tl-body stack-sm">
         <div className="subtle">
-          Entered {fmtDateTime(r.enteredAt)}
-          {r.endedAt ? ` · ended ${fmtDateTime(r.endedAt)}` : r.nextRunAt ? ` · next step ${fmtDateTime(r.nextRunAt)}` : ''}
+          Entered {fmtDateTime(r.startedAt)}
+          {ended ? ` · ended ${fmtDateTime(ended)}` : r.nextRunAt ? ` · next step ${fmtDateTime(r.nextRunAt)}` : ''}
           {r.exitReason ? ` · exit reason: ${humanize(r.exitReason)}` : ''}
-          {r.currentNode && !r.endedAt ? ` · at node ${r.currentNode}` : ''}
+          {r.currentNode && !ended ? ` · at step ${r.currentNode}` : ''}
         </div>
         {r.holdout && <div className="small muted">Held out: no emails are sent to this person in this flow by design, so the flow’s true incremental lift can be measured.</div>}
-        <details className="disclosure" open>
-          <summary className="small">Step-by-step trace ({r.steps?.length ?? 0} steps)</summary>
-          {r.steps?.length ? (
+        <details className="disclosure" open={r.status === 'failed' || bad}>
+          <summary className="small">Step-by-step trace ({r.steps.length} step{r.steps.length === 1 ? '' : 's'})</summary>
+          {r.steps.length ? (
             <ol className="stack-sm" style={{ margin: '8px 0 0', paddingLeft: 20 }}>
               {r.steps.map((s, i) => <StepRow key={i} s={s} brandId={brandId} />)}
             </ol>
@@ -201,37 +240,33 @@ function RunItem({ r, brandId }: { r: FlowRunTrace; brandId: string }) {
   );
 }
 
-export function StepRow({ s, brandId }: { s: FlowTraceStep; brandId: string }) {
-  const failed = s.decision ? failingCheck(s.decision.checks) : null;
-  const info = s.decision && s.decision.outcome !== 'send' ? reasonInfo(s.decision.reason ?? failed?.name) : null;
+function StepRow({ s, brandId }: { s: Step; brandId: string }) {
+  const info = s.outcome && s.outcome !== 'send' && s.outcome !== 'failed' ? reasonInfo(s.reason) : null;
   return (
     <li>
       <div className="row" style={{ gap: 6 }}>
-        <span aria-hidden="true" style={{ width: 16, display: 'inline-block', textAlign: 'center' }}>{STEP_ICON[s.kind] ?? '•'}</span>
+        <span aria-hidden="true" style={{ width: 16, display: 'inline-block', textAlign: 'center' }}>{STEP_ICON[s.kind]}</span>
         <strong>{stepLabel(s)}</strong>
         {s.nodeId && <code>{s.nodeId}</code>}
-        {s.nodeType && <span className="subtle">{humanize(s.nodeType)}</span>}
-        {s.decision && <Badge tone={OUTCOME[s.decision.outcome]?.tone ?? 'neutral'} icon={OUTCOME[s.decision.outcome]?.icon}>{OUTCOME[s.decision.outcome]?.label ?? s.decision.outcome}</Badge>}
+        {s.outcome && <Badge tone={OUTCOME[s.outcome].tone} icon={OUTCOME[s.outcome].icon}>{OUTCOME[s.outcome].label}</Badge>}
         <span className="subtle">{fmtDateTime(s.at)}</span>
       </div>
-      {(s.note || s.next !== undefined) && (
-        <div className="small muted" style={{ marginLeft: 22 }}>
-          {s.note}{s.next !== undefined && s.kind === 'goto' ? `${s.note ? ' → ' : '→ '}${s.next ?? 'end of flow'}` : ''}
-        </div>
-      )}
-      {s.decision && (
+      {info && (
         <div style={{ marginLeft: 22 }} className="stack-sm">
-          {failed?.detail && <div className="small"><strong>({failed.detail})</strong> {info?.what}</div>}
-          {info?.fix && <div className="small"><strong>How to fix:</strong> {info.fix(brandId)}</div>}
-          {s.decision.checks && s.decision.checks.length > 0 && <CheckList checks={s.decision.checks} label="Send checks" />}
+          <div className="small muted">{info.what}</div>
+          {info.fix && <div className="small"><strong>How to fix:</strong> {info.fix(brandId)}</div>}
         </div>
       )}
-      {s.messageId && !s.decision && <div className="subtle" style={{ marginLeft: 22 }}>Message {s.messageId}</div>}
+      {s.messageId && (
+        <div className="small" style={{ marginLeft: 22 }}>
+          <a href={`#${messageAnchor(s.messageId)}`}>See this email’s checks</a>
+        </div>
+      )}
     </li>
   );
 }
 
-function RejectionItem({ x, brandId }: { x: EntryRejection; brandId: string }) {
+function RejectionItem({ x, brandId }: { x: Rejection; brandId: string }) {
   return (
     <li className="tl-item">
       <span className="tl-dot warn" aria-hidden="true">✕</span>
@@ -240,7 +275,7 @@ function RejectionItem({ x, brandId }: { x: EntryRejection; brandId: string }) {
         <Badge tone="warn" icon="✕">Not entered</Badge>
         <Time at={x.at} />
       </div>
-      {x.detail && <div className="tl-body small muted">{x.detail}</div>}
+      {x.triggerEventId && <div className="tl-body small subtle">Trigger event <code>{x.triggerEventId}</code></div>}
     </li>
   );
 }

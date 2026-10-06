@@ -61,6 +61,7 @@ export const TOOL_SCOPES = {
   flow_report: ['flows:read', 'reports:read'],
   flow_library: ['flows:read'],
   operating_brief: ['reports:read', 'campaigns:read', 'flows:read', 'deliverability:read', 'settings:read'],
+  revenue_opportunities: ['reports:read', 'flows:read'],
   integration_health: ['settings:read'],
   deliverability_status: ['deliverability:read'],
   attribution_report: ['reports:read'],
@@ -94,6 +95,7 @@ const INSTRUCTIONS = `Relay is an email marketing platform where every send, ski
 You are connected to ONE brand. Use these tools to investigate ("why didn't Jane get the cart email?" → explain_profile), to analyse reports, and to DRAFT segments, templates, campaigns and flows.
 You cannot activate flows or send campaigns directly: request_campaign_send submits a campaign for sending and, unless the key has the campaigns:send scope, a human must approve it in the Relay UI. Flows you create stay drafts until a human activates them.
 Before authoring definitions read relay://docs/segment-dsl and relay://docs/flow-dsl. Always validate and preview/simulate before proposing.
+To find where the brand is leaving revenue on the table, call revenue_opportunities: every item carries its evidence, and any money figure is labelled as a fact (value at stake), a planning scenario (with its formula) or measured results. Never present a scenario as a forecast. To act, draft the suggested library flow (flow_library + create_flow_draft) or a campaign; a human activates or approves it.
 For a broad operational diagnosis, call operating_brief first, then use the linked source-specific tools to investigate any blocker or attention item. The brief is evidence only and never replaces campaign preflight.
 Before relying on Shopify-based reports or customer events, call integration_health. A quiet store is not unhealthy by itself; only durable connection, initial-sync and reconciliation evidence decides readiness.
 Engagement numbers exclude machine opens (Apple MPP) and bot clicks; do not recommend strategies based on raw opens. Never suggest buying lists, hiding unsubscribe links or evading spam filters.
@@ -536,6 +538,32 @@ export function createRelayMcpServer(opts: CreateRelayMcpServerOptions): McpServ
     const r = await api.operations.brief();
     const lines = r.areas.map((x) => `- ${x.label}: ${x.state} — ${x.detail}`).join('\n');
     return ok(`Marketing operating brief: ${r.state}. ${r.summary}\n${lines}`, r);
+  });
+
+  tool('revenue_opportunities', {
+    title: 'Revenue opportunities',
+    description: 'Ranked, evidence-backed opportunities from the brand’s own data: abandoned checkouts, product views without purchase, new subscribers, first-time buyers, lapsed customers, dormant and unengaged subscribers, and tracking gaps. Money is labelled as value at stake (a fact), a planning scenario (explicit rate and formula, not a forecast) or realized revenue from live flows. Read-only; each open item names the library flow or campaign to draft.',
+    input: {},
+    annotations: READ,
+  }, async (_a, { api }) => {
+    const r = await api.opportunities.get();
+    if (!r.report) {
+      return ok(r.status === 'computing'
+        ? 'Opportunities are being computed in the background; try again in a minute.'
+        : 'No opportunity snapshot exists yet. A human can press Refresh on the Opportunities page (snapshots are also computed daily).', r);
+    }
+    const cur = r.report.currency;
+    const fmt = (n: number) => `${cur} ${n.toLocaleString('en-US', { maximumFractionDigits: 0 })}`;
+    const lines = r.report.opportunities.map((o) => {
+      const money = o.realized && o.state === 'covered' ? `realized ${fmt(o.realized.amount)} from ${o.realized.orders} orders in ${o.realized.windowDays} days`
+        : o.estimate ? `scenario ${fmt(o.estimate.amount)}/month (${o.estimate.formula})`
+          : o.valueAtStake ? `value at stake ${fmt(o.valueAtStake.amount)}` : 'no money estimate';
+      const act = o.action?.libraryId ? ` Next: draft library flow "${o.action.libraryId}".` : o.action ? ` Next: ${o.action.label}.` : '';
+      const dismissed = o.dismissal ? ` [dismissed: ${o.dismissal.reason}]` : '';
+      return `- ${o.title} — ${o.state}${dismissed}; ${money}. ${o.summary}${act}`;
+    }).join('\n');
+    const head = `Revenue opportunities (${r.report.windowDays}-day window, computed ${r.computedAt}${r.stale ? ', stale' : ''}): ${r.report.totals.open} open, planning total ${fmt(r.report.totals.openEstimate)}/month; ${fmt(r.report.totals.realized)} realized by live flows.`;
+    return ok(`${head}\nScenario figures are planning arithmetic, not forecasts.\n${lines}`, r);
   });
 
   tool('integration_health', {

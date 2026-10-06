@@ -12,5 +12,12 @@ export interface AppCtx {
 }
 
 export function createAppCtx(cfg: Config): AppCtx {
-  return { cfg, db: new Db(cfg.databaseUrl, 20), sys: new Db(cfg.systemDatabaseUrl, 10), keys: new LocalKeyProvider(cfg.masterKey) };
+  const d = cfg.database;
+  const common = { statementTimeoutMs: d.statementTimeoutMs, idleInTransactionTimeoutMs: d.idleInTransactionTimeoutMs, connectionTimeoutMs: d.connectionTimeoutMs };
+  return {
+    cfg,
+    db: new Db(cfg.databaseUrl, { ...common, max: d.appPoolMax, applicationName: 'relay-api' }),
+    sys: new Db(cfg.systemDatabaseUrl, { ...common, max: d.systemPoolMax, applicationName: 'relay-api-system' }),
+    keys: new LocalKeyProvider(cfg.masterKey),
+  };
 }

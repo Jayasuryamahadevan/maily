@@ -14,6 +14,36 @@ function boundedInt(name: string, fallback: number, min: number, max: number): n
   return value;
 }
 
+/**
+ * TRUST_PROXY: `true` (trust every hop — only behind a proxy that overwrites X-Forwarded-For),
+ * a hop count (e.g. `2` for load balancer + web proxy; robust when the edge appends to a
+ * client-supplied header), or a comma-separated list of trusted proxy addresses/CIDRs.
+ */
+export function parseTrustProxy(raw: string | undefined): boolean | number | string[] {
+  const v = (raw ?? '').trim();
+  if (v === '' || v === 'false') return false;
+  if (v === 'true') return true;
+  if (/^\d+$/.test(v)) {
+    const hops = Number(v);
+    if (hops < 1 || hops > 10) throw new Error('TRUST_PROXY hop count must be between 1 and 10');
+    return hops;
+  }
+  const list = v.split(',').map((s) => s.trim()).filter(Boolean);
+  if (!list.length || list.some((s) => !/^[0-9A-Fa-f:.]+(\/\d{1,3})?$/.test(s) && !['loopback', 'linklocal', 'uniquelocal'].includes(s))) {
+    throw new Error('TRUST_PROXY must be true, false, a hop count, or a comma-separated list of IP addresses/CIDRs');
+  }
+  return list;
+}
+
+/**
+ * Fastify's trust function. A bare hop count is deliberately *not* passed through: Fastify 5.12+
+ * treats a numeric trustProxy as "trust nothing", which would put every client behind the proxy's
+ * address (one shared rate-limit bucket). Trusting the nearest `n` hops is the documented meaning.
+ */
+export function trustProxyOption(v: boolean | number | string[]): boolean | string[] | ((address: string, hop: number) => boolean) {
+  return typeof v === 'number' ? (_address: string, hop: number) => hop < v : v;
+}
+
 export function loadConfig() {
   const cfg = {
     port: boundedInt('PORT', 4000, 1, 65_535),
@@ -49,13 +79,49 @@ export function loadConfig() {
     // Same variables and defaults as the worker, so preflight and deliverability report the caps it enforces.
     platformDailySendLimit: boundedInt('RELAY_PLATFORM_DAILY_SEND_LIMIT', 100_000, 1, 100_000_000),
     defaultBrandDailySendLimit: boundedInt('RELAY_DEFAULT_BRAND_DAILY_SEND_LIMIT', 10_000, 1, 10_000_000),
+    trustProxy: parseTrustProxy(process.env.TRUST_PROXY),
+    logLevel: process.env.LOG_LEVEL ?? 'info',
+    http: {
+      /** Default request-body ceiling; a few routes (CSV upload, templates, flow import) raise it explicitly. */
+      bodyLimitBytes: boundedInt('HTTP_BODY_LIMIT_BYTES', 1024 * 1024, 16 * 1024, 64 * 1024 * 1024),
+      /** Whole request (headers + body) must arrive within this; bounds slow-upload clients. */
+      requestTimeoutMs: boundedInt('HTTP_REQUEST_TIMEOUT_MS', 300_000, 1_000, 3_600_000),
+      /** Keep above the load balancer's idle timeout (60 s on most) to avoid spurious 502s. */
+      keepAliveTimeoutMs: boundedInt('HTTP_KEEP_ALIVE_TIMEOUT_MS', 72_000, 1_000, 600_000),
+    },
+    shutdown: {
+      /** After SIGTERM, /readyz fails for this long before the listener closes (lets the LB drain). */
+      drainDelayMs: boundedInt('SHUTDOWN_DRAIN_DELAY_MS', 0, 0, 120_000),
+      /** In-flight requests get this long to finish before the process exits anyway. */
+      timeoutMs: boundedInt('SHUTDOWN_TIMEOUT_MS', 25_000, 1_000, 600_000),
+    },
+    database: {
+      appPoolMax: boundedInt('DB_POOL_MAX', 20, 1, 500),
+      systemPoolMax: boundedInt('DB_SYSTEM_POOL_MAX', 10, 1, 500),
+      statementTimeoutMs: boundedInt('DB_STATEMENT_TIMEOUT_MS', 30_000, 0, 3_600_000),
+      idleInTransactionTimeoutMs: boundedInt('DB_IDLE_IN_TRANSACTION_TIMEOUT_MS', 300_000, 0, 3_600_000),
+      connectionTimeoutMs: boundedInt('DB_CONNECTION_TIMEOUT_MS', 10_000, 100, 600_000),
+    },
+    /**
+     * Internal Prometheus listener (GET /metrics). Unset/0 = disabled. Never route it through the
+     * public load balancer; beyond loopback every scrape needs `Authorization: Bearer METRICS_TOKEN`.
+     */
+    metricsPort: boundedInt('METRICS_PORT', 0, 0, 65_535),
+    metricsHost: process.env.METRICS_HOST ?? '127.0.0.1',
+    metricsToken: process.env.METRICS_TOKEN ?? '',
   };
   if (process.env.NODE_ENV === 'production') {
     for (const [name, value] of Object.entries({ API_PUBLIC_URL: cfg.apiUrl, WEB_PUBLIC_URL: cfg.webUrl, TRACKING_PUBLIC_URL: cfg.trackingUrl })) {
       if (!value.startsWith('https://')) throw new Error(`${name} must use HTTPS in production`);
     }
-    if (process.env.TRUST_PROXY !== 'true') throw new Error('TRUST_PROXY=true is required in production behind a TLS proxy');
+    if (cfg.trustProxy === false) throw new Error('TRUST_PROXY (true, a hop count, or proxy CIDRs) is required in production behind a TLS proxy');
     if (!process.env.RELAY_MAX_BRAND_DAILY_SEND_LIMIT) throw new Error('RELAY_MAX_BRAND_DAILY_SEND_LIMIT must be explicitly set in production');
+    if (cfg.metricsToken && cfg.metricsToken.length < 32) throw new Error('METRICS_TOKEN must be at least 32 characters in production');
+  }
+  if (cfg.metricsToken && /\s/.test(cfg.metricsToken)) throw new Error('METRICS_TOKEN must not contain whitespace');
+  if (cfg.metricsPort && cfg.metricsPort === cfg.port) throw new Error('METRICS_PORT must differ from PORT');
+  if (cfg.metricsPort && !['127.0.0.1', '::1', 'localhost'].includes(cfg.metricsHost) && !cfg.metricsToken) {
+    throw new Error('METRICS_TOKEN is required when the metrics listener binds beyond loopback (METRICS_HOST)');
   }
   return cfg;
 }

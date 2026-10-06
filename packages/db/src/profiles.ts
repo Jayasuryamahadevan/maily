@@ -7,7 +7,7 @@
  *      The merge stores full snapshots of both so it can be reverted (a common complaint about
  *      incumbents is that wrong merges are permanent).
  */
-import { invalid, RelayError, type ConsentState } from '@relay/core';
+import { emailHash, invalid, RelayError, type ConsentState } from '@relay/core';
 import { one, many, type Queryable } from './client.js';
 
 export interface ProfileInput {
@@ -128,6 +128,11 @@ export async function upsertProfile(q: Queryable, brandId: string, input: Profil
     // unsubscribe is lifted only by fresh, documented consent given after it (same policy as the
     // suppression DELETE route, which refuses non-manual reasons outright).
     if (input.consent.state === 'subscribed') {
+      // Erasures are kept only as a hash (erased_addresses), so they are checked separately.
+      const erased = target.email
+        ? await one(q, `SELECT 1 FROM erased_addresses WHERE brand_id = $1 AND email_hash = $2`, [brandId, emailHash(target.email)])
+        : null;
+      if (erased) throw invalid('Cannot re-subscribe: address is suppressed (erasure)');
       const sup = await one(q, `SELECT reason, created_at FROM suppressions WHERE brand_id = $1 AND email = $2 FOR UPDATE`, [brandId, target.email]);
       if (sup && (sup.reason === 'complaint' || sup.reason === 'erasure')) {
         throw invalid(`Cannot re-subscribe: address is suppressed (${sup.reason})`);

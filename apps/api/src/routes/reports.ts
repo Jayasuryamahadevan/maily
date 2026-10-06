@@ -131,6 +131,8 @@ function exportStatus(row: any): 'pending' | 'running' | 'ready' | 'failed' {
  */
 async function exportFile(ctx: AppCtx, row: any): Promise<{ path: string; size: number; ext: 'csv' | 'jsonl' } | null> {
   if (row.status !== 'done' || !row.file_path) return null;
+  // Expired (retention) or invalidated by an erasure: never served, even if the file is still on disk.
+  if (row.expired_at || (row.expires_at && new Date(row.expires_at).getTime() <= Date.now())) return null;
   const name = basename(String(row.file_path));
   const m = /^([0-9a-f-]{36})\.(csv|jsonl)$/i.exec(name);
   if (!m || m[1]!.toLowerCase() !== String(row.id).toLowerCase()) return null;
@@ -157,14 +159,23 @@ async function exportJson(ctx: AppCtx, row: any) {
     status: status === 'ready' && !file ? 'failed' : status,
     createdAt: row.created_at,
     completedAt: row.completed_at,
+    // Export files contain personal data and are deleted after this time.
+    expiresAt: row.status === 'done' ? row.expires_at ?? null : null,
     rowCount: row.row_count,
     sizeBytes: file?.size ?? null,
-    error: status === 'ready' && !file ? 'Export file is no longer available; request a new export.' : row.error ? String(row.error).slice(0, 500) : null,
+    error: status === 'ready' && !file ? unavailableReason(row) : row.error ? String(row.error).slice(0, 500) : null,
     requestedBy: row.requested_by,
   };
 }
 
-const EXPORT_SELECT = `SELECT e.id, e.brand_id, e.kind, e.status, e.file_path, e.row_count, e.requested_by, e.error, e.created_at, e.completed_at, j.status AS job_status
+function unavailableReason(row: any): string {
+  if (row.expired_reason === 'erasure') return 'This export was withdrawn because a person in it asked to be erased; request a new export.';
+  if (row.expired_at || (row.expires_at && new Date(row.expires_at).getTime() <= Date.now())) return 'This export has expired (files are kept for 7 days); request a new export.';
+  return 'Export file is no longer available; request a new export.';
+}
+
+const EXPORT_SELECT = `SELECT e.id, e.brand_id, e.kind, e.status, e.file_path, e.row_count, e.requested_by, e.error, e.created_at, e.completed_at,
+    e.expires_at, e.expired_at, e.expired_reason, j.status AS job_status
   FROM exports e
   LEFT JOIN LATERAL (SELECT status FROM jobs WHERE kind = 'export.run' AND dedupe_key = e.id::text AND status IN ('queued','running') ORDER BY id DESC LIMIT 1) j ON true`;
 
@@ -461,7 +472,7 @@ export default async function reportsRoutes(app: FastifyInstance, ctx: AppCtx) {
     const a = await requireBrand(ctx, req, brandId, 'data:export');
     const row = await db.brand(brandId, (tx) => getExport(tx, brandId, id));
     const file = await exportFile(ctx, row);
-    if (!file) throw new RelayError('not_found', row.status === 'done' ? 'Export file is no longer available' : 'Export is not ready yet', 404);
+    if (!file) throw new RelayError('not_found', row.status === 'done' ? unavailableReason(row) : 'Export is not ready yet', 404);
     // Exports contain personal data: every download is recorded before a byte is sent.
     await db.brand(brandId, (tx) => audit(tx, { orgId: a.orgId, brandId, actor: a.actor, action: 'export.downloaded', target: `export:${id}`, detail: { kind: row.kind, bytes: file.size }, ip: req.ip }));
     const date = new Date(row.created_at).toISOString().slice(0, 10);

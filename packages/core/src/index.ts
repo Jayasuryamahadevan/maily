@@ -12,3 +12,4 @@ export * from './scopes.js';
 export * from './metrics.js';
 export * from './integration-health.js';
 export * from './operating-health.js';
+export * from './opportunities.js';

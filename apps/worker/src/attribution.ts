@@ -17,7 +17,7 @@ export async function attributeOrder(ctx: Ctx, brandId: string, orderExternalId:
     await ctx.db.query(`DELETE FROM attributions WHERE brand_id = $1 AND order_external_id = $2`, [brandId, orderExternalId]);
     return;
   }
-  const msg = await one(ctx.db.pool, `SELECT campaign_id, flow_id FROM messages WHERE id = $1`, [r.messageId]);
+  const msg = await one(ctx.db.pool, `SELECT campaign_id, flow_id FROM messages WHERE brand_id = $1 AND id = $2`, [brandId, r.messageId]);
   const amount = Math.max(0, Number(o.total) - Number(o.refunded));
   await ctx.db.query(
     `INSERT INTO attributions (brand_id, order_external_id, message_id, campaign_id, flow_id, model, amount, currency, reason, touch_at, order_at)

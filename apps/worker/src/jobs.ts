@@ -1,5 +1,5 @@
 /** Job kind → handler. Handlers must be idempotent: the queue delivers at least once. */
-import { enqueue, evaluateSegmentFull, one, type Job } from '@relay/db';
+import { enqueue, evaluateSegmentFull, one, redactEmails, type Job } from '@relay/db';
 import { METRICS } from '@relay/core';
 import type { Ctx } from './context.js';
 import { processEvent, processSegmentEntered, processListJoined, advanceRun } from './flows.js';
@@ -13,6 +13,7 @@ import { verifyDomain } from './domains.js';
 import { sendPlatformEmail } from './platform-email.js';
 import { sendMessage, sweepPendingAccounting } from './send.js';
 import { processProfileImport } from './imports.js';
+import { computeOpportunities } from './opportunities.js';
 
 /** Per-run context. `signal` aborts when the job's lease is lost (see heartbeat in main.ts). */
 export interface JobRun { signal: AbortSignal }
@@ -39,15 +40,19 @@ export const handlers: Record<string, Handler> = {
   'flow.advance': (ctx, j) => advanceRun(ctx, j.payload.runId),
   'segment.entered': (ctx, j) => processSegmentEntered(ctx, j.brand_id!, j.payload.segmentId, j.payload.profileIds),
   'list.joined': (ctx, j) => processListJoined(ctx, j.brand_id!, j.payload.listId, j.payload.profileIds),
+  'opportunities.compute': (ctx, j) => computeOpportunities(ctx, brandOf(j)),
   'segment.evaluate': async (ctx, j) => {
+    const brandId = brandOf(j);
     await ctx.db.tx(async (tx) => {
-      const seg = await one(tx, `SELECT id, brand_id, name, definition, time_relative FROM segments WHERE id = $1 FOR UPDATE SKIP LOCKED`, [j.payload.segmentId]);
+      const seg = await one(tx, `SELECT id, brand_id, name, definition, time_relative FROM segments WHERE brand_id = $1 AND id = $2 FOR UPDATE SKIP LOCKED`,
+        [brandId, j.payload.segmentId]);
       if (!seg) return;
-      await tx.query(`UPDATE segments SET eval_status = 'evaluating' WHERE id = $1`, [seg.id]);
+      await tx.query(`UPDATE segments SET eval_status = 'evaluating' WHERE brand_id = $1 AND id = $2`, [brandId, seg.id]);
       const r = await evaluateSegmentFull(tx, seg);
       ctx.log.info({ segmentId: seg.id, ...r }, 'segment evaluated');
     }).catch(async (e) => {
-      await ctx.db.query(`UPDATE segments SET eval_status = 'error', eval_error = $2 WHERE id = $1`, [j.payload.segmentId, (e as Error).message]);
+      await ctx.db.query(`UPDATE segments SET eval_status = 'error', eval_error = $3 WHERE brand_id = $1 AND id = $2`,
+        [brandId, j.payload.segmentId, redactEmails((e as Error).message).slice(0, 1000)]);
       throw e;
     });
   },

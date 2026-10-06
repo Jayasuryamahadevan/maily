@@ -529,3 +529,57 @@ export interface AdminDeliverability extends ListResponse<AdminDeliverabilityRow
   days: number; thresholds: BreakerThresholds;
   recentEnforcement: { id: string; brand: { id: string; name: string }; fromStatus: string; toStatus: string; actor: string; reasons: string[]; at: ISODate }[];
 }
+
+// ---------- revenue opportunities (mirror packages/core/src/opportunities.ts) ----------
+
+export type OpportunityKey =
+  | 'tracking_gap' | 'abandoned_checkout' | 'browse_abandonment' | 'welcome'
+  | 'post_purchase' | 'win_back' | 'dormant_subscribers' | 'unengaged_subscribers';
+export type OpportunityCategory = 'revenue' | 'retention' | 'risk' | 'data';
+export type OpportunityState = 'open' | 'covered' | 'insufficient_data';
+export type DismissReason = 'not_relevant' | 'handled_elsewhere' | 'later';
+export interface OpportunityMoney { amount: number; currency: string }
+export interface OpportunityDismissal { reason: DismissReason; note: string | null; dismissedBy: string; dismissedAt: ISODate; until: ISODate | null }
+export interface Opportunity {
+  key: OpportunityKey;
+  category: OpportunityCategory;
+  state: OpportunityState;
+  title: string;
+  summary: string;
+  evidence: { label: string; value: number; unit: 'count' | 'money' | 'percent' }[];
+  valueAtStake: OpportunityMoney | null;
+  estimate: (OpportunityMoney & { rate: number; basis: string; formula: string }) | null;
+  realized: (OpportunityMoney & { orders: number; windowDays: number }) | null;
+  coveredBy: { id: string; name: string }[];
+  action: { kind: 'install_flow' | 'create_campaign' | 'open_integrations'; label: string; href: string; libraryId?: string } | null;
+  dismissal: OpportunityDismissal | null;
+}
+export interface OpportunitiesResponse {
+  status: 'ready' | 'computing' | 'empty';
+  computedAt: ISODate | null;
+  stale: boolean;
+  refreshing: boolean;
+  scenarios: { key: OpportunityKey; rate: number; description: string }[];
+  report: {
+    windowDays: number;
+    currency: string;
+    totals: { openEstimate: number; realized: number; open: number; covered: number; dismissed: number };
+    opportunities: Opportunity[];
+  } | null;
+}
+export interface OpportunityHistoryPoint {
+  day: string;
+  computedAt: ISODate;
+  totals: { openEstimate: number; realized: number; open: number; covered: number };
+  byKey: Partial<Record<OpportunityKey, { state: string; estimate: number | null; realized: number | null; valueAtStake: number | null }>>;
+}
+export interface OrgOpportunityRow {
+  brand: { id: string; name: string };
+  currency: string;
+  computedAt: ISODate | null;
+  openEstimate: number | null;
+  realized: number | null;
+  open: number | null;
+  covered: number | null;
+  top: { key: OpportunityKey; title: string; category: OpportunityCategory; estimate: number | null; valueAtStake: number | null }[];
+}

@@ -16,10 +16,14 @@ function BrandShell({ brandId, children }: { brandId: string; children: ReactNod
   const brandQ = useApi<Brand>(bp(brandId, ''));
   const base = `/b/${brandId}`;
   const nav: NavSection[] = useMemo(() => [
-    { items: [{ href: base, label: 'Overview', icon: 'overview', exact: true }] },
+    { items: [
+      { href: base, label: 'Overview', icon: 'overview', exact: true },
+      { href: `${base}/opportunities`, label: 'Opportunities', icon: 'opportunities' },
+    ] },
     { title: 'Audience', items: [
       { href: `${base}/profiles`, label: 'Profiles', icon: 'profiles' },
       { href: `${base}/segments`, label: 'Segments', icon: 'segments' },
+      { href: `${base}/lists`, label: 'Lists', icon: 'lists' },
       { href: `${base}/forms`, label: 'Forms', icon: 'forms' },
     ] },
     { title: 'Messaging', items: [

@@ -12,7 +12,12 @@ const MAX_BYTES = 20 * 1024 * 1024;
 
 /** A deliberately narrow UI around the API's staged import protocol. No client-side parsing means
  * the server remains the sole source of mapping, consent and audit decisions. */
-export function ProfileImportDialog({ brandId, onCompleted }: { brandId: string; onCompleted: () => void }) {
+export function ProfileImportDialog({ brandId, onCompleted, list, label = 'Import CSV' }: {
+  brandId: string; onCompleted: () => void;
+  /** Also add every imported profile to this list. */
+  list?: { id: string; name: string; doubleOptIn: boolean };
+  label?: string;
+}) {
   const [open, setOpen] = useState(false);
   const [file, setFile] = useState<File | null>(null);
   const [attested, setAttested] = useState(false);
@@ -38,9 +43,11 @@ export function ProfileImportDialog({ brandId, onCompleted }: { brandId: string;
     if (file.size > MAX_BYTES) { setError('The CSV must be 20 MiB or smaller.'); return; }
     if (!/\.csv$/i.test(file.name) && file.type !== 'text/csv') { setError('Choose a .csv file.'); return; }
     if (attested && source.trim().length < 10) { setError('Describe the documented consent source (at least 10 characters).'); return; }
+    if (attested && list?.doubleOptIn) { setError(`“${list.name}” uses double opt-in, so contacts can’t be added to it as already subscribed. Import without the attestation, or use a single opt-in list.`); return; }
     setError(null); setImporting(true);
     try {
       const staged = await api.post<{ id: string; uploadPath: string }>(bp(brandId, '/profile-imports'), {
+        ...(list ? { listId: list.id } : {}),
         consent: attested ? { state: 'subscribed', source: source.trim(), attested: true } : { state: 'never_subscribed' },
       });
       const queued = await api.putRaw<Import>(staged.uploadPath.replace(`/v1/brands/${brandId}`, ''), file, 'text/csv');
@@ -50,9 +57,10 @@ export function ProfileImportDialog({ brandId, onCompleted }: { brandId: string;
   };
   const done = current?.status === 'completed' || current?.status === 'failed' || current?.status === 'cancelled';
   return <>
-    <Button onClick={() => setOpen(true)}>Import CSV</Button>
-    <Dialog open={open} onClose={close} title="Import profiles from CSV">
+    <Button onClick={() => setOpen(true)}>{label}</Button>
+    <Dialog open={open} onClose={close} title={list ? `Import profiles into “${list.name}”` : 'Import profiles from CSV'}>
       <div className="stack-md">
+        {list && <p className="small muted">Every valid row is created or updated as a profile and added to this list.</p>}
         <p className="small">Accepted columns: <code>email</code>, <code>external_id</code>, <code>first_name</code>, <code>last_name</code>, <code>phone</code>, <code>timezone</code>, <code>country</code>, and <code>property.name</code>. Maximum 100,000 rows and 20 MiB.</p>
         {error && <ErrorBanner error={error} />}
         {!current && <>

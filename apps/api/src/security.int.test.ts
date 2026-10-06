@@ -177,13 +177,30 @@ describe('failed bearer authentication', () => {
   });
 });
 
+/** Codes are single-use per 30 s time step; tests that need several codes pretend the clock moved on. */
+const nextTimeStep = (userId: string) => owner.query(`UPDATE users SET totp_last_step = totp_last_step - 1 WHERE id = $1`, [userId]);
+
 describe('TOTP changes', () => {
+  it('accepts each code once, even under concurrent use', async () => {
+    const u = await mkUser('viewer');
+    const secret = (await app.inject({ method: 'POST', url: '/v1/auth/mfa/totp/setup', headers: u.headers })).json().secret as string;
+    const code = await generate({ secret });
+    expect((await app.inject({ method: 'POST', url: '/v1/auth/mfa/totp/enable', headers: u.headers, payload: { code } })).statusCode).toBe(200);
+    // The code that enabled MFA cannot be replayed as a second factor.
+    expect((await app.inject({ method: 'POST', url: '/v1/auth/mfa/totp/verify', headers: u.headers, payload: { code } })).statusCode).toBe(422);
+    await nextTimeStep(u.id);
+    const fresh = await generate({ secret });
+    const both = await Promise.all([1, 2].map(() => app.inject({ method: 'POST', url: '/v1/auth/mfa/totp/verify', headers: u.headers, payload: { code: fresh } })));
+    expect(both.map((r) => r.statusCode).sort()).toEqual([200, 422]);
+  });
+
   it('requires a current code to re-enroll or disable, and keeps MFA on until the new factor is confirmed', async () => {
     const u = await mkUser('viewer');
     const setup = await app.inject({ method: 'POST', url: '/v1/auth/mfa/totp/setup', headers: u.headers });
     expect(setup.statusCode).toBe(200);
     const secret = setup.json().secret as string;
     expect((await app.inject({ method: 'POST', url: '/v1/auth/mfa/totp/enable', headers: u.headers, payload: { code: await generate({ secret }) } })).statusCode).toBe(200);
+    await nextTimeStep(u.id);
     const enabled = () => one(owner.pool, `SELECT mfa_required, totp_secret_sealed IS NOT NULL AS has_secret FROM users WHERE id = $1`, [u.id]);
     expect(await enabled()).toEqual({ mfa_required: true, has_secret: true });
 
@@ -197,11 +214,13 @@ describe('TOTP changes', () => {
 
     const re = await app.inject({ method: 'POST', url: '/v1/auth/mfa/totp/setup', headers: u.headers, payload: { currentCode: await generate({ secret }) } });
     expect(re.statusCode).toBe(200);
+    await nextTimeStep(u.id);
     // Still enforced with the old factor until the new one proves itself.
     expect(await enabled()).toEqual({ mfa_required: true, has_secret: true });
     const next = re.json().secret as string;
     expect((await app.inject({ method: 'POST', url: '/v1/auth/mfa/totp/enable', headers: u.headers, payload: { code: await generate({ secret: next }) } })).statusCode).toBe(200);
     expect(await one(owner.pool, `SELECT 1 FROM audit_log WHERE actor = $1 AND action = 'auth.mfa.reenrolled'`, [`user:${u.id}`])).not.toBeNull();
+    await nextTimeStep(u.id);
 
     expect((await app.inject({ method: 'POST', url: '/v1/auth/mfa/totp/disable', headers: u.headers, payload: {} })).statusCode).toBe(422);
     expect((await app.inject({ method: 'POST', url: '/v1/auth/mfa/totp/disable', headers: u.headers, payload: { code: await generate({ secret: next }) } })).statusCode).toBe(200);
@@ -293,5 +312,34 @@ describe('legacy inline CSV import', () => {
     const r = await app.inject({ method: 'POST', url: `/v1/brands/${b1}/imports`, headers: k.headers,
       payload: { csv: 'email\na@example.test', consent: { state: 'subscribed', attestation: 'they said yes', source: 'x' } } });
     expect(r.statusCode).toBe(404);
+  });
+});
+
+describe('transport policy', () => {
+  it('answers unknown routes in the API error shape with a request id and restrictive headers', async () => {
+    const r = await app.inject({ method: 'GET', url: '/v1/does-not-exist?token=secret' });
+    expect(r.statusCode).toBe(404);
+    expect(r.json()).toEqual({ error: { code: 'not_found', message: 'Not found' } });
+    expect(r.headers['x-request-id']).toMatch(/^[0-9a-f-]{36}$/);
+    expect(r.headers['content-security-policy']).toContain("default-src 'none'");
+    expect(r.headers['x-content-type-options']).toBe('nosniff');
+    // A client cannot choose its own request id (log correlation must be trustworthy).
+    const spoofed = await app.inject({ method: 'GET', url: '/healthz', headers: { 'request-id': 'mine' } });
+    expect(spoofed.headers['x-request-id']).not.toBe('mine');
+  });
+
+  it('keeps ordinary JSON bodies small while the large-body routes accept more', async () => {
+    const k = await mkKey(b1, ['lists:write', 'templates:write']);
+    const big = 'x'.repeat(1_200_000);
+    const list = await app.inject({ method: 'POST', url: `/v1/brands/${b1}/lists`, headers: k.headers, payload: { name: big } });
+    expect(list.statusCode).toBe(413);
+    const tpl = await app.inject({ method: 'POST', url: `/v1/brands/${b1}/templates/render`, headers: k.headers, payload: { format: 'html', source: `<p>${big}</p>` } });
+    expect(tpl.statusCode).not.toBe(413);
+  });
+
+  it('reports readiness of both database roles', async () => {
+    const r = await app.inject({ method: 'GET', url: '/readyz' });
+    expect(r.statusCode).toBe(200);
+    expect(r.json()).toEqual({ ok: true });
   });
 });

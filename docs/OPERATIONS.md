@@ -7,7 +7,7 @@ fast when a production-only safety setting is missing; do not weaken those check
 
 The API requires `DATABASE_URL_APP`, `DATABASE_URL_WORKER`, `RELAY_MASTER_KEY`,
 `RELAY_SIGNING_KEY`, `SESSION_COOKIE_SECRET`, HTTPS `API_PUBLIC_URL`, `WEB_PUBLIC_URL`, and
-`TRACKING_PUBLIC_URL`, plus `TRUST_PROXY=true`. Inject secrets from the deployment platform's
+`TRACKING_PUBLIC_URL`, plus `TRUST_PROXY` (see below). Inject secrets from the deployment platform's
 secret manager; never put them in a compose file or source control.
 
 The worker requires the worker database URL and both Relay keys, `MAIL_PROVIDER=ses`, `AWS_REGION`,
@@ -38,9 +38,34 @@ Also required or strongly recommended:
 
 Never set `RELAY_DEV_SKIP_DNS` in production (it is ignored with SES, but it has no place there).
 
-Per-IP rate limits, form bot defence and recorded consent IPs depend on the client address. Set
-`TRUST_PROXY=true` only behind a proxy that overwrites `X-Forwarded-For`, and make sure the web
-tier's `/api` proxy forwards it.
+Per-IP rate limits, form bot defence and recorded consent IPs depend on the client address.
+`TRUST_PROXY` accepts:
+
+| Value | Use when |
+| --- | --- |
+| `true` | Every hop is trusted. Only behind a proxy that **overwrites** `X-Forwarded-For`. |
+| hop count, e.g. `2` | The edge appends to a client-supplied header (most cloud load balancers). Count every proxy in front of the API, including the web tier's `/api` proxy. |
+| address/CIDR list, e.g. `10.0.0.0/8,loopback` | The proxies have stable private addresses. Most robust. |
+
+Production refuses to start with `TRUST_PROXY` unset or `false`. Make sure the web tier's `/api`
+proxy forwards `X-Forwarded-For`.
+
+### Runtime limits (API)
+
+All have safe defaults; set them only to match your platform.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `HTTP_BODY_LIMIT_BYTES` | 1 MiB | Default request-body ceiling. Template, event-batch, CSV-upload and flow-import routes have their own larger limits. |
+| `HTTP_REQUEST_TIMEOUT_MS` | 300000 | A whole request must arrive within this (bounds slow uploads). |
+| `HTTP_KEEP_ALIVE_TIMEOUT_MS` | 72000 | Keep above the load balancer's idle timeout to avoid spurious 502s. |
+| `SHUTDOWN_DRAIN_DELAY_MS` | 0 | After SIGTERM, `/readyz` returns 503 for this long before the listener closes. Set it to the load balancer's health-check interval × failure threshold. |
+| `SHUTDOWN_TIMEOUT_MS` | 25000 | In-flight requests get this long to finish; keep it below the orchestrator's kill grace period. |
+| `DB_POOL_MAX` / `DB_SYSTEM_POOL_MAX` | 20 / 10 | Connections per API replica (tenant / system role). Replicas × pools must fit Postgres `max_connections` with room for workers and migrations. |
+| `DB_STATEMENT_TIMEOUT_MS` | 30000 | Server-side statement timeout. |
+| `DB_IDLE_IN_TRANSACTION_TIMEOUT_MS` | 300000 | A leaked transaction cannot hold locks longer than this. |
+| `DB_CONNECTION_TIMEOUT_MS` | 10000 | Pool exhaustion becomes an error rather than a hung request. |
+| `METRICS_PORT`, `METRICS_HOST`, `METRICS_TOKEN` | off, `127.0.0.1`, — | Internal Prometheus listener (`GET /metrics`). Never route it through the public load balancer. Binding beyond loopback requires a token of at least 32 characters, sent as `Authorization: Bearer`. |
 
 ## Deployment order
 
@@ -109,9 +134,29 @@ Images: `docker build --target migrate|api|worker|web|mcp .` (the web target tak
 - Magic links: at most 5 per address per 15 minutes and 20 per day, besides the per-IP limit.
 - Failed bearer authentication: 30 per 5 minutes per IP, then `429` for unknown or malformed keys.
 
+## Data retention
+
+The worker's `retention` task (daily) and `scrub-secrets` task (every 10 minutes) enforce these
+windows in bounded batches; both are idempotent and safe in every replica.
+
+| Data | Kept |
+| --- | --- |
+| Sign-in and double opt-in links inside finished platform-email jobs | Scrubbed within about an hour |
+| Finished jobs / dead-lettered jobs | 3 days / 30 days |
+| Raw inbound webhook bodies (customer PII) | Redacted after 3 days; rows (replay dedupe) deleted after 14 days; failed ones after 30 days |
+| Export files | 7 days, then deleted. A brand-wide export is withdrawn at once when a person in it is erased |
+| Unconfirmed or rejected form submissions | 30 days (never consent evidence) |
+| Idempotency keys, sessions, login tokens, passkey challenges, OAuth states | Until expiry (keys: 2 days) |
+| Closed privacy-request subjects | Minimised to a hash / Shopify id after completion (exports after 30 days) |
+| Erased people | Only `sha256(lower(email))` in `erased_addresses`, which blocks re-collection and sending. Orders and attributions stay as commerce records, unlinked from the person |
+
 ## Monitoring and response
 
-Probe `/healthz` for liveness and `/readyz` for database readiness. Alert on non-2xx readiness,
+Probe `/healthz` for liveness (never touches the database) and `/readyz` for readiness (both
+database roles answer within 2 s and the process is not draining). With `METRICS_PORT` set, scrape
+`/metrics` for queue depth and age per lane (`relay_jobs_*`), unprocessed webhooks, brands by send
+status, segment evaluation errors, ambiguous send failures, pending accounting, overdue flow
+timers, pool occupancy and event-loop delay. Alert on non-2xx readiness,
 worker restarts, queue `dead` jobs, `ambiguous:` send failures, segments in `eval_status='error'`, queue age, database connection exhaustion, SES complaint/bounce
 events, and a brand transition to `throttled` or `paused`. Centralize the structured Pino logs and
 retain audit/enforcement records according to the signed DPA and retention policy.
