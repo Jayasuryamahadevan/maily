@@ -219,6 +219,23 @@ type CampaignReport = { recipients; sent; skipped: Record<SkipReason, number>; d
 | GET | `/v1/brands/:b/exports/:id` / `/download` | status `pending \| running \| ready \| failed`; download streams CSV / NDJSON as an attachment. At most 3 pending exports per brand (429 `too_many_exports`). Files hold personal data: a ready export has `expiresAt` (7 days) after which its file is deleted, and a brand-wide export is withdrawn at once when a person in it is erased (`error` says which). |
 | GET | `/v1/brands/:b/audit?limit=&cursor=` | |
 
+## Revenue opportunities
+
+Evidence-backed opportunities computed from the brand's own data by the worker (job `opportunities.compute`, refreshed daily and on demand) and stored as snapshots of aggregates only. Rules: `packages/core/src/opportunities.ts`; facts: `packages/db/src/opportunities.ts`.
+
+Every money figure says what it is: `valueAtStake` is a fact (e.g. summed value of abandoned checkouts from reachable subscribers); `estimate` is a **planning scenario** (a declared rate from `scenarios` × facts, with its `formula`, over the same 30-day window) and is never present once a live flow covers the opportunity; `realized` is revenue attributed to the covering live flows in the window. "Reachable" means subscribed, with an email address, not merged and not suppressed. Opportunities: `tracking_gap`, `abandoned_checkout`, `browse_abandonment`, `welcome`, `post_purchase`, `win_back`, `dormant_subscribers`, `unengaged_subscribers`; state `open | covered | insufficient_data` (cohort below 20, or an immaterial share). Coverage is judged from live flows' triggers and first-email timing.
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/v1/brands/:b/opportunities` | `{ status: 'ready' \| 'computing' \| 'empty', computedAt, stale, refreshing, scenarios[], report: { windowDays, currency, totals: { openEstimate, realized, open, covered, dismissed }, opportunities[] } \| null }`. Each opportunity: `{ key, category: 'revenue' \| 'retention' \| 'risk' \| 'data', state, title, summary, evidence[{ label, value, unit }], valueAtStake, estimate, realized, coveredBy[{ id, name }], action: { kind: 'install_flow' \| 'create_campaign' \| 'open_integrations', label, href, libraryId? } \| null, dismissal }`. Requires `reports:read` and `flows:read`. |
+| POST | `/v1/brands/:b/opportunities/refresh` | `202 { queued, alreadyQueued }`: enqueues a recompute (deduplicated per brand; 6/hour). Same scopes as GET. |
+| GET | `/v1/brands/:b/opportunities/history?days=90` | `{ days, data: [{ day, computedAt, totals, byKey: { [key]: { state, estimate, realized, valueAtStake } } }] }`, one point per day (7–180 days). |
+| POST | `/v1/brands/:b/opportunities/:key/dismiss` | `{ reason: 'not_relevant' \| 'handled_elsewhere' \| 'later', note?, days? }` (`days` 1–180, default 30, snoozes `later`). Hides advice only; audited (`opportunity.dismissed`). `campaigns:write`. Unknown key → 404. |
+| DELETE | `/v1/brands/:b/opportunities/:key/dismiss` | `{ key, restored }`; audited (`opportunity.restored`). |
+| GET | `/v1/orgs/:orgId/opportunities` | Session only. `{ data: [{ brand, currency, computedAt, openEstimate, realized, open, covered, top[≤3] }] }` for the brands you can see, largest open planning total first. |
+
+Acting on an opportunity is ordinary drafting: `install_flow` imports the named `/flow-library` item through `/flows/import` as a draft, which a human with `flows:activate` must activate.
+
 ## Integrations
 
 | Method | Path | Notes |

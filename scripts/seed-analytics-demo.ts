@@ -11,6 +11,8 @@
  * a product demo.
  */
 import { Db, many, one, type Queryable } from '../packages/db/src/client.js';
+import { gatherOpportunityFacts, insertOpportunitySnapshot } from '../packages/db/src/opportunities.js';
+import { assessRevenueOpportunities } from '../packages/core/src/opportunities.js';
 
 if (process.env.NODE_ENV === 'production') {
   console.error('Refusing to add demo analytics to a production database.');
@@ -136,6 +138,47 @@ async function storeOrders(tx: Queryable, brandId: string, messages: DemoMessage
   }
 }
 
+/**
+ * Store behaviour for the Revenue opportunities page: 80 demo shoppers whose checkouts, product views,
+ * orders and subscription dates produce every opportunity kind with realistic (made-up) values.
+ * Idempotent: the shoppers are upserted and their demo events and orders are replaced on every run.
+ */
+async function storeOpportunityFixture(tx: Queryable, brandId: string) {
+  const day = (d: number, h = 0) => `now() - make_interval(days => ${d}, hours => ${h})`;
+  const ids: string[] = [];
+  for (let i = 0; i < 80; i++) {
+    const consentDays = i < 40 ? 120 : i < 60 ? 6 : 200;
+    const r = await one(tx,
+      `INSERT INTO profiles (brand_id, email, first_name, email_consent, consent_source, consent_at, properties)
+       VALUES ($1,$2,$3,'subscribed','demo_analytics', ${day(consentDays)}, '{"demo":"opportunities"}'::jsonb)
+       ON CONFLICT (brand_id, email) WHERE email IS NOT NULL AND merged_into IS NULL DO UPDATE SET email_consent = 'subscribed', consent_at = EXCLUDED.consent_at
+       RETURNING id`, [brandId, `shopper-${String(i).padStart(2, '0')}@northwind-demo.test`, `Shopper ${i}`]);
+    ids.push(String(r!.id));
+  }
+  await tx.query(`DELETE FROM events WHERE brand_id = $1 AND source = 'demo_opportunities'`, [brandId]);
+  await tx.query(`DELETE FROM orders WHERE brand_id = $1 AND external_id LIKE 'demo-opp-%'`, [brandId]);
+  const event = (i: number, metric: string, d: number, h: number, value: number | null = null) => tx.query(
+    `INSERT INTO events (brand_id, profile_id, metric, occurred_at, value, source) VALUES ($1,$2,$3, ${day(d, h)}, $4, 'demo_opportunities')`,
+    [brandId, ids[i], metric, value]);
+  const order = (i: number, d: number, total: number) => tx.query(
+    `INSERT INTO orders (brand_id, external_id, profile_id, placed_at, currency, total, status, source_updated_at, shop)
+     VALUES ($1,$2,$3, ${day(d)}, 'USD', $4, 'placed', ${day(d)}, 'northwind-demo.myshopify.com')`,
+    [brandId, `demo-opp-${i}-${d}`, ids[i], total]);
+  // Checkouts: shoppers 0–29 started one; 0–4 finished within the hour, the rest abandoned it.
+  for (let i = 0; i < 30; i++) {
+    await event(i, 'Started Checkout', 2 + (i % 18), 3, 60 + (i * 7) % 130);
+    if (i < 5) await event(i, 'Placed Order', 2 + (i % 18), 2, 60 + (i * 7) % 130);
+  }
+  // Product views without a cart or checkout: shoppers 30–59.
+  for (let i = 30; i < 60; i++) await event(i, 'Viewed Product', 2 + (i % 9), 1);
+  // New subscribers 40–47 made a first order; 60–71 lapsed this month; 72–79 lapsed long ago.
+  for (let i = 40; i < 48; i++) await order(i, 3 + (i % 5), 70 + i);
+  for (let i = 60; i < 72; i++) await order(i, 92 + (i % 25), 95);
+  for (let i = 72; i < 80; i++) await order(i, 220 + i, 110);
+  // A steady trickle of recent repeat orders sets the average order value.
+  for (let i = 0; i < 5; i++) { await order(i, 20 + i, 85); await order(i, 40 + i, 75); }
+}
+
 async function seed() {
   const db = new Db(databaseUrl!, 2);
   try {
@@ -258,12 +301,21 @@ async function seed() {
             r.unsubscribes, r.humanOpens, r.machineOpens, r.humanClicks, r.botClicks],
         );
       }
+      await storeOpportunityFixture(tx, brandId);
       await storeNotSentDecisions(tx, brandId, profiles.map((p) => String(p.id)), templateId, campaignId, flowId);
       await storeOrders(tx, brandId, sent, campaignId, flowId);
       for (const profileId of new Set(sent.map((m) => m.profileId))) {
         await tx.query(`INSERT INTO billing_usage (brand_id, period, profile_id, first_sent_at) VALUES ($1,to_char(current_date,'YYYY-MM'),$2,now()) ON CONFLICT DO NOTHING`, [brandId, profileId]);
       }
       console.log(`Seeded analytics demo for ${BRAND_NAME} (${brandId}): ${sent.length} sent messages, 5 store orders, and 3 human-click attributions.`);
+      return brandId;
+    }).then(async (brandId) => {
+      // Compute the Revenue opportunities snapshot now so the page is populated without a worker.
+      const now = new Date();
+      const facts = await db.tx((tx) => gatherOpportunityFacts(tx, brandId, now, { connected: false, healthy: false }));
+      const report = assessRevenueOpportunities(facts);
+      await insertOpportunitySnapshot(db.pool, brandId, now, facts, report);
+      console.log(`Revenue opportunities: ${report.totals.open} open (planning total ${report.currency} ${report.totals.openEstimate.toLocaleString('en-US')}/month).`);
     });
   } finally {
     await db.end();

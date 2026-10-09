@@ -1,6 +1,6 @@
 /**
  * API log hygiene. Access logs must never carry a usable credential: signed link tokens live in
- * URL paths (`/u/<token>`, `/p/<token>`, `/t/c/<token>`, `/t/o/<token>.gif`, `/v1/confirm/<token>`,
+ * URL paths (`/u/<token>`, `/p/<token>`, `/t/c/<token>`, `/t/o/<token>.gif`, `/v/<token>`, `/v1/confirm/<token>`,
  * and any future token route), OAuth callbacks carry `code`/`state`/`hmac` in the query string,
  * and headers carry session cookies, CSRF tokens and API keys. Error details from Postgres can
  * quote row values (e.g. an email address in a unique-violation detail), so those are redacted too.
@@ -17,7 +17,7 @@ const REDACTED = '[redacted]';
 const SIGNED_TOKEN = /^eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{22}(\.[a-z]{2,4})?$/;
 const HAS_EMAIL = /@|%40/i;
 /** Path prefixes whose remainder is a bearer credential regardless of its shape. */
-const TOKEN_PREFIXES = ['/u/', '/p/', '/t/c/', '/t/o/', '/v1/confirm/'];
+const TOKEN_PREFIXES = ['/u/', '/p/', '/t/c/', '/t/o/', '/v/', '/v1/confirm/'];
 const SENSITIVE_QUERY = new Set(['token', 'code', 'state', 'hmac', 'signature', 'sig', 'key', 'api_key', 'apikey', 'secret', 'password', 'session', 'access_token', 'refresh_token', 'id_token', 'email']);
 
 /** Returns `url` with credential-bearing path segments and query values replaced. */

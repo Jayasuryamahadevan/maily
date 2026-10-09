@@ -40,6 +40,7 @@ describe('log redaction', () => {
   it('removes bearer credentials from token routes and sensitive query values', () => {
     expect(redactUrl('/u/eyJhbGciOiJIUzI1NiJ9.abcdefghijklmnopqrstuv')).toBe('/u/[redacted]');
     expect(redactUrl('/t/o/anything.gif')).toBe('/t/o/[redacted]');
+    expect(redactUrl('/v/anything-at-all')).toBe('/v/[redacted]');
     expect(redactUrl('/v1/integrations/shopify/callback?code=abc&shop=x.myshopify.com&hmac=f00&state=s'))
       .toBe('/v1/integrations/shopify/callback?code=[redacted]&shop=x.myshopify.com&hmac=[redacted]&state=[redacted]');
     expect(redactUrl('/v1/brands/b/suppressions/jane%40example.com')).toBe('/v1/brands/b/suppressions/[email]');

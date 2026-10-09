@@ -49,6 +49,7 @@ For a feature spanning several layers, also read:
 | Auth, authorization, tenancy | `apps/api/src/auth.ts`, `packages/core/src/scopes.ts` |
 | Shopify | `apps/api/src/routes/integrations.ts`, `apps/worker/src/shopify.ts`, `packages/shopify/src/*` |
 | Reporting, exports, audit | `apps/api/src/routes/reports.ts`, `apps/worker/src/{attribution,exports}.ts` |
+| Revenue opportunities | `packages/core/src/opportunities.ts`, `packages/db/src/opportunities.ts`, `apps/worker/src/opportunities.ts`, `apps/api/src/routes/opportunities.ts` |
 | MCP / agent interface | `apps/mcp/README.md`, `apps/mcp/src/server.ts` |
 | Web UI | `apps/web/AGENTS.md`, then the matching route and component |
 
@@ -121,6 +122,8 @@ Route modules and their responsibility boundaries:
 | `public.ts` | tracking redirects, unsubscribe, forms and public event capture |
 | `integrations.ts` | Shopify OAuth/settings and incoming Shopify/SES webhooks |
 | `reports.ts` | aggregate reports, attribution, billing, exports and audit |
+| `opportunities.ts` | revenue-opportunity snapshots, refresh, dismissals, agency roll-up |
+| `operations.ts` | read-only marketing operating brief |
 
 ### Worker (`apps/worker`)
 
@@ -169,6 +172,8 @@ The most important table families are:
 | Flows | `flows`, `flow_versions`, `flow_runs`, `flow_run_steps`, `flow_entry_rejections` |
 | Deliverability/accounting | `sending_domains`, `deliverability_daily`, `enforcement_actions`, `daily_send_capacity`, `attributions`, `billing_usage` |
 | Integration/operations | `integrations`, `inbound_webhooks`, `privacy_requests`, `exports`, `jobs`, `audit_log`, `idempotency_keys` |
+| Advice/projections | `opportunity_snapshots` (worker-written aggregates), `opportunity_dismissals` |
+| Privacy | `erased_addresses` (hash-only proof of erasure; checked on every send and re-subscribe) |
 
 Raw inbound events are immutable. Derived memberships, rollups, reports, and attribution are
 projections that can be recomputed. Prefer recording a new correction/audit/decision over mutating

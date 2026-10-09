@@ -13,6 +13,14 @@ reservations rather than per-process counters.
 
 ## What Relay includes
 
+- **Revenue opportunities.** Relay reads a brand's own orders, checkouts, product views,
+  subscribers and email history and lists where money is being left on the table — abandoned
+  checkouts, browsers who never bought, new subscribers and first-time buyers with no follow-up,
+  newly lapsed customers, dormant and unengaged subscribers, missing storefront tracking. Each item
+  shows its evidence; money is labelled as a fact (value at stake), a planning scenario (declared
+  rate and formula, never a forecast) or revenue a live flow actually earned. One click drafts the
+  matching library flow for a human to review and activate, and agencies see the same view
+  across every brand.
 - Agency and brand tenancy with PostgreSQL row-level security (RLS), scoped API keys, sessions,
   magic links, passkeys, and TOTP MFA.
 - Profiles, consent history, suppression, identity merge/revert, events, lists, segments, forms,
@@ -85,8 +93,9 @@ a demo agency with an approved brand ("Northwind Outfitters"), ten subscribed pr
 template, a segment and a sending domain. It is safe to re-run and refuses to run in production.
 
 To populate the Reports dashboard with representative sends, human engagement, bot/machine activity,
-campaign and flow performance, send decisions, orders, and attribution, run `pnpm demo:analytics`
-after the base seed. This is a local-development-only, idempotent fixture in a separate **Northwind
+campaign and flow performance, send decisions, orders, attribution, and a Revenue opportunities
+snapshot (80 demo shoppers with checkouts, product views and order histories), run
+`pnpm demo:analytics` after the base seed. This is a local-development-only, idempotent fixture in a separate **Northwind
 Analytics Demo** brand, so it never mixes with existing local work.
 
 `.env.example` sets `RELAY_DEV_SKIP_DNS=true` so the seeded `.test` domain can send to Mailpit.
